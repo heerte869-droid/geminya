@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Geminya · 浏览器控制</title><link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <img src="icons/agy-48.png" alt="Geminya" width="32" height="32" class="avatar">
+      <div class="brand-text">
+        <h1>Geminya</h1>
+        <span class="sub">Antigravity Browser Bridge</span>
+      </div>
+    </div>
+    <span id="state" class="pill" role="status"><span class="dot"></span><span id="stateText">检测中</span></span>
+  </header>
+
+  <main class="main">
+    <section class="card tab-card">
+      <div class="tab-label" id="context">当前标签页</div>
+      <h2 id="title" class="tab-title">正在读取标签页…</h2>
+      <div id="site" class="tab-site"></div>
+    </section>
+
+    <div class="actions">
+      <button id="share" class="btn primary" disabled>共享当前页</button>
+      <button id="view" class="btn secondary" hidden>查看任务页</button>
+      <button id="stop" class="btn danger" hidden>停止共享</button>
+    </div>
+
+    <section class="card prefs-card">
+      <div class="pref-row">
+        <span class="pref-label">光标显示</span>
+        <div class="seg" role="radiogroup" aria-label="光标显示模式">
+          <button type="button" class="seg-btn" data-mode="companion">陪伴</button>
+          <button type="button" class="seg-btn" data-mode="clean">整洁</button>
+          <button type="button" class="seg-btn" data-mode="hidden">隐藏</button>
+        </div>
+      </div>
+      <div class="pref-row">
+        <span class="pref-label">移动动画</span>
+        <div class="seg" role="radiogroup" aria-label="移动动画模式">
+          <button type="button" class="seg-btn" data-motion="fluent">流畅</button>
+          <button type="button" class="seg-btn" data-motion="instant">极速</button>
+        </div>
+      </div>
+    </section>
+
+    <output id="notice" class="notice" role="status" hidden></output>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

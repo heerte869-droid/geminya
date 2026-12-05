@@ -1,0 +1,8 @@
+node_modules/
+native/build/
+native/candidates/
+dist/
+.DS_Store
+*.log
+*.tgz
+*.zip

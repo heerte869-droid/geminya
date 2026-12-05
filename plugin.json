@@ -1,0 +1,15 @@
+{
+  "name": "geminya",
+  "displayName": "Geminya · 星喵光标",
+  "version": "1.0.0",
+  "description": "Independent AI visual cursor & computer-use plugin for Antigravity: native macOS Core Animation overlay + AX/SkyLight control, standalone Chrome extension with isolated page cursor & task tabs, optional loopback CDP, and an interactive Geminya Studio.",
+  "author": "heerte869-droid",
+  "homepage": "https://github.com/heerte869-droid/geminya",
+  "repository": "https://github.com/heerte869-droid/geminya",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "打开 Geminya 星喵光标控制台，调整涂装与 Chrome 连接",
+    "用 Geminya 操作 macOS 原生应用（如计算器、备忘录）",
+    "用 Geminya 连接 Chrome，在网页中展示星喵光标并协作完成任务"
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "name": "geminya",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "Geminya: independent visual AI cursor & computer-use plugin for Antigravity (macOS Core Animation overlay + standalone Chrome extension + optional CDP + MCP App Studio).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/heerte869-droid/geminya.git"
+  },
+  "homepage": "https://github.com/heerte869-droid/geminya",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:native": "node scripts/build-native.mjs",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:extension": "node scripts/build-browser-extension.mjs",
+    "build": "npm run build:native && npm run build:ui && npm run build:extension",
+    "setup:chrome": "node scripts/setup-browser.mjs --install",
+    "install:agy": "node scripts/install-plugin.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "playwright-core": "^1.58.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12"
+  }
+}
