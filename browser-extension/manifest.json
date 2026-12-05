@@ -1,7 +1,7 @@
 {
   "name": "Geminya · Antigravity 浏览器控制",
   "description": "为 Antigravity 提供独立可视星喵光标与 Chrome 协同控制，支持任务标签组与随时一键断开。",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmlzyDBwECHGkV7sisIrzOdZLj1wPwfrzUwTd0SN34HfIQGlMltqPARVrrQg0ZhToWn9USPRbaFJquyhKfsK23JCl7+pCe1I9P7vE+4jkFR/iSIIZxbq9nZwixkGx7DfdJB6EwlkmkXUtXL5uMTm2SKmmTAnW2qOE3CsdmSU98+vpRbT9nIddZiM0q0v8jlRoRrrXW5JgE1zCCvOuiui5cwGsgmsUrqLha9lve7t5sNK7uoPuHPJDqffLT78rQZSNWCLBZdFYNZxZyaSDr4bbQ7qptdfj4umHTbQTAe+H56A7bGQbvBeAupNFcLluBFSqRRGu6217EmHDISsm7S/OlwIDAQAB",
   "permissions": [

@@ -3,6 +3,25 @@ import { operate } from './page.js';
 
 const HOST_PAGE = 'local.antigravity.starlight_browser';
 const HOST_TASKS = 'local.antigravity.starlight_tasks';
+const PROTOCOL_VERSION = 2;
+const CAPABILITIES = [
+  'ping',
+  'listAllTabs',
+  'attachTab',
+  'openTask',
+  'listTaskTabs',
+  'selectTaskTab',
+  'closeTaskTab',
+  'closeTab',
+  'navigateTab',
+  'back',
+  'forward',
+  'reload',
+  'batch',
+  'shadowDom',
+  'freeCall',
+  'reloadExtension',
+];
 const HOTSPOTS = {
   large: { x: 0.0764, y: 0.0695 },
   mini: { x: 0.1008, y: 0.092 },
@@ -17,6 +36,7 @@ let connected = false;
 let launcher = null;
 let launcherReady = false;
 let launcherRetry = null;
+let taskMembers = [];
 
 function isHttpUrl(value) {
   try {
@@ -25,6 +45,13 @@ function isHttpUrl(value) {
   } catch {
     return false;
   }
+}
+
+function effectiveTabUrl(tab, fallback = '') {
+  if (isHttpUrl(tab?.url)) return tab.url;
+  if (isHttpUrl(tab?.pendingUrl)) return tab.pendingUrl;
+  if (isHttpUrl(fallback)) return fallback;
+  return '';
 }
 
 function allowed(value) {
@@ -43,7 +70,7 @@ async function setIcon(id, active) {
     chrome.action.setBadgeBackgroundColor({ tabId: id, color: '#6d4aff' }),
     chrome.action.setTitle({
       tabId: id,
-      title: active ? 'Antigravity 星光指针正在协同此页 · 点击查看状态' : 'Antigravity · 星光指针',
+      title: active ? 'Geminya 星喵光标正在协同此页 · 点击查看状态' : 'Geminya · 星喵光标',
     }),
   ]);
 }
@@ -69,6 +96,35 @@ function clearPage(owner, callId) {
     .catch(() => {});
 }
 
+async function saveTaskMembers() {
+  try {
+    await chrome.storage.session.set({ taskMembers });
+  } catch {}
+}
+
+function upsertTaskMember(entry) {
+  const existing = taskMembers.find((m) => m.id === entry.id);
+  if (existing) {
+    Object.assign(existing, entry);
+  } else {
+    taskMembers.push({ ...entry });
+  }
+  if (target) {
+    const tExisting = target.members.find((m) => m.id === entry.id);
+    if (tExisting) Object.assign(tExisting, entry);
+    else target.members.push({ ...entry });
+  }
+  void saveTaskMembers();
+}
+
+function removeTaskMember(tabId) {
+  taskMembers = taskMembers.filter((m) => m.id !== tabId);
+  if (target) {
+    target.members = target.members.filter((m) => m.id !== tabId);
+  }
+  void saveTaskMembers();
+}
+
 function disconnect(forget = true) {
   if (forget) {
     generation++;
@@ -89,26 +145,43 @@ function disconnect(forget = true) {
   if (forget && prev) void releaseGroups(prev.members);
 }
 
-async function waitForTabReady(tabId, timeoutMs = 6000) {
-  const initial = await chrome.tabs.get(tabId);
-  if (isHttpUrl(initial.url) && initial.status === 'complete') return initial;
+async function waitForTabReady(tabId, timeoutMs = 6500) {
+  let initial = await chrome.tabs.get(tabId).catch(() => null);
+  if (!initial) throw new Error('目标标签页已关闭');
+  if (isHttpUrl(initial.url) && initial.status === 'complete' && !initial.pendingUrl) {
+    return initial;
+  }
   return new Promise((resolve) => {
     let settled = false;
     let timer = 0;
+    let settleDelay = 0;
     const done = async () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(settleDelay);
       chrome.tabs.onUpdated.removeListener(onUpdate);
-      resolve(await chrome.tabs.get(tabId).catch(() => initial));
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve((await chrome.tabs.get(tabId).catch(() => initial)) || initial);
+    };
+    const onRemoved = (removedId) => {
+      if (removedId === tabId) void done();
     };
     const onUpdate = (id, change, tab) => {
       if (id !== tabId) return;
       if (isHttpUrl(tab.url) && (change.status === 'complete' || tab.status === 'complete')) {
-        void done();
+        clearTimeout(settleDelay);
+        // Brief settle window so immediate meta/JS redirects (e.g. Colab, OAuth) start before returning
+        settleDelay = setTimeout(async () => {
+          const latest = await chrome.tabs.get(tabId).catch(() => tab);
+          if (!latest || (latest.status === 'complete' && !latest.pendingUrl)) {
+            void done();
+          }
+        }, 140);
       }
     };
     chrome.tabs.onUpdated.addListener(onUpdate);
+    chrome.tabs.onRemoved.addListener(onRemoved);
     timer = setTimeout(() => void done(), timeoutMs);
   });
 }
@@ -116,16 +189,31 @@ async function waitForTabReady(tabId, timeoutMs = 6000) {
 async function metadata() {
   if (!target) throw new Error('没有共享标签页');
   let t = await chrome.tabs.get(target.id);
-  if ((!t.url || t.url === 'about:blank') && isHttpUrl(t.pendingUrl)) {
-    t = await waitForTabReady(target.id, 3500);
+  if (
+    t.status === 'loading' ||
+    ((!t.url || t.url === 'about:blank') && isHttpUrl(t.pendingUrl))
+  ) {
+    t = await waitForTabReady(target.id, 4500);
   }
   if (!t.url || !allowed(t.url)) {
-    throw new Error('标签页已离开共享站点，请在新页面点击星光指针图标重新共享');
+    throw new Error('标签页已离开共享站点，请在新页面点击星喵光标图标重新共享');
+  }
+  if (target.allowAnyOrigin) {
+    try {
+      const nextOrigin = new URL(t.url).origin;
+      if (nextOrigin !== target.origin) {
+        target.origin = nextOrigin;
+        void saveShare(target);
+      }
+    } catch {}
   }
   const w = await chrome.windows.get(t.windowId);
-  const member = target.members.find((entry) => entry.id === t.id);
+  const member =
+    target.members.find((entry) => entry.id === t.id) ||
+    taskMembers.find((entry) => entry.id === t.id);
   return {
     extensionVersion: chrome.runtime.getManifest().version,
+    protocolVersion: PROTOCOL_VERSION,
     tabId: String(t.id),
     url: t.url,
     active: t.active,
@@ -226,6 +314,15 @@ async function prepareLayer(owner, tab) {
 
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
   const owner = target;
+  if (owner?.id === id && owner.allowAnyOrigin && isHttpUrl(tab.url)) {
+    try {
+      const nextOrigin = new URL(tab.url).origin;
+      if (nextOrigin !== owner.origin) {
+        owner.origin = nextOrigin;
+        void saveShare(owner);
+      }
+    } catch {}
+  }
   if (
     owner?.id === id &&
     owner.visual?.mode === 'companion' &&
@@ -251,46 +348,92 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (!target) return;
-  target.members = target.members.filter((m) => m.id !== tabId);
-  if (target.id === tabId) disconnect(true);
+  removeTaskMember(tabId);
+  if (target && target.id === tabId) disconnect(true);
 });
 
 async function saveShare(owner) {
   if (target === owner) {
-    await chrome.storage.session.set({
-      sharedTab: {
-        id: owner.id,
-        origin: owner.origin,
-        allowAnyOrigin: owner.allowAnyOrigin === true,
-        members: owner.members,
-        groupTitle: owner.groupTitle,
-      },
-    });
+    await chrome.storage.session
+      .set({
+        sharedTab: {
+          id: owner.id,
+          origin: owner.origin,
+          allowAnyOrigin: owner.allowAnyOrigin === true,
+          members: owner.members,
+          groupTitle: owner.groupTitle,
+        },
+        taskMembers,
+      })
+      .catch(() => {});
   }
+}
+
+async function restoreSession() {
+  try {
+    const saved = await chrome.storage.session.get(['sharedTab', 'taskMembers']);
+    if (Array.isArray(saved?.taskMembers)) {
+      const alive = [];
+      for (const m of saved.taskMembers) {
+        const t = await chrome.tabs.get(m.id).catch(() => null);
+        if (t) alive.push(m);
+      }
+      taskMembers = alive;
+    }
+    if (!target && saved?.sharedTab?.id) {
+      const tab = await chrome.tabs.get(saved.sharedTab.id).catch(() => null);
+      const url = effectiveTabUrl(tab);
+      if (tab && url) {
+        const restored = {
+          id: tab.id,
+          origin: new URL(url).origin,
+          allowAnyOrigin: saved.sharedTab.allowAnyOrigin === true,
+          key: crypto.randomUUID(),
+          members: Array.isArray(saved.sharedTab.members) ? saved.sharedTab.members : [{ id: tab.id }],
+          groupTitle: saved.sharedTab.groupTitle || 'Geminya',
+          visual: null,
+          visualEpoch: 0,
+        };
+        target = restored;
+        await setIcon(tab.id, true);
+        attachPagePort(restored);
+      }
+    }
+  } catch {}
 }
 
 async function groupCreated(owner, tab, valid) {
   await groupNewTab(owner, tab, () => target === owner && valid()).catch(() => {});
+  const m = owner.members.find((entry) => entry.id === tab.id);
+  if (m) upsertTaskMember(m);
   await saveShare(owner);
 }
 
-async function listTaskTabs(owner) {
+async function listTrackedTaskTabs() {
+  const combined = new Map();
+  for (const m of taskMembers) combined.set(m.id, m);
+  for (const m of target?.members || []) combined.set(m.id, m);
+
   const rows = await Promise.all(
-    owner.members.map(async (member) => {
+    [...combined.values()].map(async (member) => {
       const tab = await chrome.tabs.get(member.id).catch(() => null);
-      if (!tab) return null;
-      if (isHttpUrl(tab.url)) {
+      if (!tab) {
+        removeTaskMember(member.id);
+        return null;
+      }
+      const url = effectiveTabUrl(tab);
+      if (url) {
         return {
           tabId: String(tab.id),
-          current: tab.id === owner.id,
+          current: target?.id === tab.id,
           selectedInWindow: tab.active,
-          url: tab.url,
+          loading: tab.status === 'loading',
+          url,
           title: tab.title?.slice(0, 200) || '',
         };
       }
       if (tab.status === 'loading') {
-        return { tabId: String(tab.id), loading: true, current: tab.id === owner.id };
+        return { tabId: String(tab.id), loading: true, current: target?.id === tab.id };
       }
       return null;
     })
@@ -298,43 +441,51 @@ async function listTaskTabs(owner) {
   return rows.filter(Boolean);
 }
 
-async function selectTaskTab(owner, id, valid) {
-  const member = owner.members.find((entry) => String(entry.id) === String(id));
-  if (!member) throw new Error('请选择当前任务已打开的标签');
-  const deadline = Date.now() + 5000;
-  let tab;
-  for (;;) {
-    valid();
-    tab = await chrome.tabs.get(member.id);
-    valid();
-    if (target !== owner) throw new Error('任务标签已变化');
-    if (isHttpUrl(tab.url) && (!tab.pendingUrl || tab.url === tab.pendingUrl)) break;
-    if (Date.now() >= deadline) throw new Error('任务页尚未就绪');
-    await new Promise((resolve) => setTimeout(resolve, 80));
+async function selectTrackedTaskTab(id, { focus = true, valid = () => {} } = {}) {
+  const numId = Number(id);
+  if (!Number.isInteger(numId)) throw new Error('无效的标签页 ID');
+  const tab = await chrome.tabs.get(numId).catch(() => null);
+  if (!tab || tab.incognito) throw new Error('指定标签页不存在或已关闭');
+
+  const settled = await waitForTabReady(tab.id, 5000);
+  valid();
+  const url = effectiveTabUrl(settled);
+  if (!url) throw new Error('目标标签页不是普通 HTTP(S) 网页');
+
+  if (focus !== false) {
+    await chrome.tabs.update(settled.id, { active: true }).catch(() => {});
+    await chrome.windows.update(settled.windowId, { focused: true }).catch(() => {});
   }
-  if (tab.id !== owner.id) {
-    const next = {
-      ...owner,
-      id: tab.id,
-      origin: new URL(tab.url).origin,
-      key: crypto.randomUUID(),
-    };
-    clearPage(owner);
-    target = next;
-    generation++;
-    await Promise.all([setIcon(owner.id, false), setIcon(next.id, true), saveShare(next)]);
-    if (next.visual?.mode === 'companion') void prepareLayer(next, tab).catch(() => {});
+
+  if (target && target.id === settled.id && connected) {
+    return { tabId: String(settled.id), url, title: settled.title || '', reused: true, requiresObservation: true };
   }
-  return { tabId: String(tab.id), url: tab.url, title: tab.title || '', requiresObservation: true };
+
+  await shareTab(settled, {
+    createdByAGY: taskMembers.some((m) => m.id === settled.id && m.createdByAGY),
+    allowAnyOrigin: true,
+    initialUrl: url,
+    groupTitle: target?.groupTitle || 'Geminya',
+  });
+  await waitForPageConnected(2500);
+  return { tabId: String(settled.id), url, title: settled.title || '', requiresObservation: true };
 }
 
-async function closeTaskTab(owner, id) {
-  const member = owner.members.find((entry) => String(entry.id) === String(id));
-  if (!member) throw new Error('未找到指定的任务标签');
-  await chrome.tabs.remove(member.id);
-  owner.members = owner.members.filter((m) => m.id !== member.id);
-  await saveShare(owner);
-  return { closed: true, tabId: String(member.id) };
+async function closeTrackedTab(id) {
+  const numId = id != null ? Number(id) : target?.id;
+  if (!Number.isInteger(numId)) throw new Error('未找到指定的任务标签');
+  const tab = await chrome.tabs.get(numId).catch(() => null);
+  removeTaskMember(numId);
+  if (!tab) {
+    return { closed: true, alreadyClosed: true, tabId: String(numId) };
+  }
+  await chrome.tabs.remove(numId);
+  if (target?.id === numId) {
+    disconnect(true);
+  } else if (target) {
+    await saveShare(target);
+  }
+  return { closed: true, tabId: String(numId) };
 }
 
 async function runInPage(input, tabId, documentId) {
@@ -357,10 +508,16 @@ async function runInPage(input, tabId, documentId) {
   return row;
 }
 
-async function captureScreenshot(owner, tabId) {
-  const tab = await chrome.tabs.get(tabId);
+async function captureScreenshot(owner, tabId, { activate = false } = {}) {
+  let tab = await chrome.tabs.get(tabId);
   if (!tab.active) {
-    throw new Error('仅支持对当前窗口可见的活动标签页截图');
+    if (activate) {
+      await chrome.tabs.update(tabId, { active: true });
+      await new Promise((r) => setTimeout(r, 120));
+      tab = await chrome.tabs.get(tabId);
+    } else {
+      throw new Error('标签页当前在后台，请传入 activate: true 或先 selectTaskTab 切换到前台后再截图');
+    }
   }
   await chrome.scripting
     .executeScript({
@@ -409,29 +566,32 @@ async function execute(m, port) {
     return meta;
   }
   if (m.op === 'listTaskTabs') {
-    const tabs = await listTaskTabs(owner);
+    const tabs = await listTrackedTaskTabs();
     valid();
     return { tabs };
   }
   if (m.op === 'selectTaskTab') {
-    return selectTaskTab(owner, m.args.targetTabId, valid);
+    return selectTrackedTaskTab(m.args.targetTabId, { focus: m.args.focus !== false, valid });
   }
   if (m.op === 'closeTaskTab') {
-    return closeTaskTab(owner, m.args.targetTabId);
+    return closeTrackedTab(m.args.targetTabId);
   }
   if (m.op === 'screenshot') {
-    return captureScreenshot(owner, Number(meta.tabId));
+    return captureScreenshot(owner, Number(meta.tabId), { activate: m.args.activate === true });
   }
   if (m.op === 'back') {
     await chrome.tabs.goBack(Number(meta.tabId));
+    await waitForTabReady(Number(meta.tabId), 4500).catch(() => {});
     return { navigated: 'back', requiresObservation: true };
   }
   if (m.op === 'forward') {
     await chrome.tabs.goForward(Number(meta.tabId));
+    await waitForTabReady(Number(meta.tabId), 4500).catch(() => {});
     return { navigated: 'forward', requiresObservation: true };
   }
   if (m.op === 'reload') {
     await chrome.tabs.reload(Number(meta.tabId));
+    await waitForTabReady(Number(meta.tabId), 5000).catch(() => {});
     return { reloaded: true, requiresObservation: true };
   }
 
@@ -442,8 +602,16 @@ async function execute(m, port) {
   if (m.args.tabId && meta.tabId !== String(m.args.tabId)) {
     throw new Error('目标标签已变化，请重新观察');
   }
-  if (m.args.url && meta.url !== m.args.url) {
-    throw new Error('页面已变化，请重新观察');
+  if (m.args.url) {
+    try {
+      const a = new URL(meta.url);
+      const b = new URL(m.args.url);
+      if (a.origin !== b.origin || a.pathname !== b.pathname || a.search !== b.search) {
+        throw new Error('页面已变化，请重新观察');
+      }
+    } catch (e) {
+      if (e.message === '页面已变化，请重新观察') throw e;
+    }
   }
 
   const supportedOps = [
@@ -471,7 +639,7 @@ async function execute(m, port) {
   activity = {
     at: Date.now(),
     id: m.id,
-    label: ['observe', 'verifyPlayback'].includes(m.op) ? '正在观察页面' : '星光指针操作中',
+    label: ['observe', 'verifyPlayback'].includes(m.op) ? '正在观察页面' : '星喵光标操作中',
   };
 
   const tabId = Number(meta.tabId);
@@ -528,9 +696,9 @@ async function execute(m, port) {
             owner.origin = new URL(stepRow.result.navigate).origin;
             await saveShare(owner);
           }
+          await waitForTabReady(tabId, 5000).catch(() => {});
           return { batch: results, navigated: true, url: stepRow.result.navigate, requiresObservation: true };
         }
-        // Immediately re-observe inside page so next step has fresh snapshotId & latest DOM state
         const liveMeta = await chrome.tabs.get(tabId);
         if (liveMeta.url !== meta.url) {
           return { batch: results, urlChanged: true, url: liveMeta.url, requiresObservation: true };
@@ -553,8 +721,8 @@ async function execute(m, port) {
         owner.origin = new URL(m.args.destination).origin;
         await saveShare(owner);
       }
-      await waitForTabReady(tabId, 5000);
-      return { navigated: true, url: m.args.destination, requiresObservation: true };
+      const settled = await waitForTabReady(tabId, 5500).catch(() => null);
+      return { navigated: true, url: settled?.url || m.args.destination, requiresObservation: true };
     }
 
     const row = await runInPage(input, tabId);
@@ -566,7 +734,7 @@ async function execute(m, port) {
         active: false,
         url: row.result.navigate,
       });
-      owner.members.push({ id: child.id, createdByAGY: true });
+      upsertTaskMember({ id: child.id, createdByAGY: true });
       await groupCreated(owner, child, () => link === port && pending.has(m.id));
       return {
         tabId: String(child.id),
@@ -581,8 +749,8 @@ async function execute(m, port) {
         owner.origin = new URL(row.result.navigate).origin;
         await saveShare(owner);
       }
-      await waitForTabReady(tabId, 5000);
-      return { navigated: true, url: row.result.navigate, requiresObservation: true };
+      const settled = await waitForTabReady(tabId, 5500).catch(() => null);
+      return { navigated: true, url: settled?.url || row.result.navigate, requiresObservation: true };
     }
     if (
       m.args.autoObserve === true &&
@@ -590,8 +758,10 @@ async function execute(m, port) {
         m.op
       )
     ) {
+      // Brief micro-tick so SPA frameworks (React/Vue/Lit) flush synchronous state updates
+      await new Promise((r) => setTimeout(r, 35));
       const liveTab = await chrome.tabs.get(tabId).catch(() => null);
-      if (liveTab && liveTab.url === meta.url) {
+      if (liveTab && liveTab.status !== 'loading' && liveTab.url === meta.url) {
         const fresh = await runInPage({ ...input, op: 'observe' }, tabId).catch(() => null);
         if (fresh?.result) return { result: row.result, snapshot: fresh.result };
       }
@@ -600,6 +770,14 @@ async function execute(m, port) {
   } finally {
     if (activity?.id === m.id) activity = null;
   }
+}
+
+async function waitForPageConnected(timeoutMs = 2500) {
+  const waitUntil = Date.now() + timeoutMs;
+  while (!connected && Date.now() < waitUntil) {
+    await new Promise((r) => setTimeout(r, 35));
+  }
+  return connected;
 }
 
 function attachPagePort(owner) {
@@ -673,15 +851,13 @@ function attachPagePort(owner) {
 }
 
 async function shareTab(tab, options = {}) {
-  const effectiveUrl = isHttpUrl(tab?.url)
-    ? tab.url
-    : isHttpUrl(tab?.pendingUrl)
-      ? tab.pendingUrl
-      : isHttpUrl(options.initialUrl)
-        ? options.initialUrl
-        : '';
+  const effectiveUrl = effectiveTabUrl(tab, options.initialUrl);
   if (!tab?.id || !effectiveUrl) {
     throw new Error('仅支持共享普通 HTTP / HTTPS 网页（不支持浏览器内置页）');
+  }
+  const existingMembers = [...taskMembers];
+  if (!existingMembers.some((m) => m.id === tab.id)) {
+    existingMembers.push({ id: tab.id, createdByAGY: options.createdByAGY === true });
   }
   disconnect(false);
   const owner = {
@@ -689,12 +865,13 @@ async function shareTab(tab, options = {}) {
     origin: new URL(effectiveUrl).origin,
     allowAnyOrigin: options.allowAnyOrigin === true,
     key: crypto.randomUUID(),
-    members: [{ id: tab.id, createdByAGY: options.createdByAGY === true }],
-    groupTitle: options.groupTitle || '星光指针',
+    members: existingMembers,
+    groupTitle: options.groupTitle || 'Geminya',
     visual: null,
     visualEpoch: 0,
   };
   target = owner;
+  upsertTaskMember({ id: tab.id, createdByAGY: options.createdByAGY === true });
   await setIcon(tab.id, true);
   await saveShare(owner);
   attachPagePort(owner);
@@ -724,66 +901,131 @@ function connectLauncher() {
       if (msg.type !== 'request') return;
       try {
         let result;
-        if (msg.op === 'openExtensionsManager') {
+        if (msg.op === 'ping') {
+          result = {
+            extensionVersion: chrome.runtime.getManifest().version,
+            protocolVersion: PROTOCOL_VERSION,
+            capabilities: CAPABILITIES,
+            connected,
+            targetTabId: target ? String(target.id) : null,
+            taskCount: taskMembers.length,
+          };
+        } else if (msg.op === 'reloadExtension') {
+          port.postMessage({ type: 'reply', id: msg.id, result: { reloading: true } });
+          setTimeout(() => chrome.runtime.reload(), 60);
+          return;
+        } else if (msg.op === 'openExtensionsManager') {
           const wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
           const win = wins.find((w) => w.focused) || wins[0];
           if (!win) throw new Error('没有可用的普通 Chrome 窗口');
           const tab = await chrome.tabs.create({
             windowId: win.id,
             url: 'chrome://extensions/',
-            active: false,
+            active: msg.args?.active === true,
           });
-          result = { created: true, tabId: String(tab.id), openedInBackground: true };
+          result = { created: true, tabId: String(tab.id), openedInBackground: msg.args?.active !== true };
         } else if (msg.op === 'listAllTabs') {
           const wins = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
           const tabs = [];
           for (const w of wins) {
             if (w.incognito) continue;
             for (const t of w.tabs || []) {
-              if (!isHttpUrl(t.url)) continue;
+              const url = effectiveTabUrl(t);
+              if (!url) continue;
               tabs.push({
                 tabId: String(t.id),
                 windowId: w.id,
                 active: t.active && w.focused,
                 activeInWindow: t.active,
+                loading: t.status === 'loading',
                 shared: target?.id === t.id,
                 title: (t.title || '').slice(0, 200),
-                url: t.url,
+                url,
               });
             }
           }
           result = { tabs };
+        } else if (msg.op === 'listTaskTabs') {
+          result = { tabs: await listTrackedTaskTabs() };
+        } else if (msg.op === 'selectTaskTab') {
+          result = await selectTrackedTaskTab(msg.args?.targetTabId, {
+            focus: msg.args?.focus !== false,
+          });
+        } else if (msg.op === 'closeTaskTab' || msg.op === 'closeTab') {
+          result = await closeTrackedTab(msg.args?.targetTabId ?? msg.args?.tabId);
+        } else if (msg.op === 'navigateTab') {
+          const tabId = Number(msg.args?.tabId ?? target?.id);
+          const destination = msg.args?.url;
+          if (!Number.isInteger(tabId)) throw new Error('没有可导航的标签页');
+          if (!isHttpUrl(destination)) throw new Error('仅支持跳转 HTTP(S) 网址');
+          await chrome.tabs.update(tabId, { url: destination });
+          if (target?.id === tabId) {
+            target.origin = new URL(destination).origin;
+            await saveShare(target);
+          }
+          const settled = await waitForTabReady(tabId, 5500).catch(() => null);
+          result = { navigated: true, tabId: String(tabId), url: settled?.url || destination, requiresObservation: true };
+        } else if (msg.op === 'back' || msg.op === 'forward' || msg.op === 'reload') {
+          const tabId = Number(msg.args?.tabId ?? target?.id);
+          if (!Number.isInteger(tabId)) throw new Error('没有可操作的标签页');
+          if (msg.op === 'back') await chrome.tabs.goBack(tabId);
+          else if (msg.op === 'forward') await chrome.tabs.goForward(tabId);
+          else await chrome.tabs.reload(tabId);
+          const settled = await waitForTabReady(tabId, 5000).catch(() => null);
+          result = {
+            ...(msg.op === 'reload' ? { reloaded: true } : { navigated: msg.op }),
+            tabId: String(tabId),
+            url: settled?.url || '',
+            requiresObservation: true,
+          };
         } else if (msg.op === 'attachTab') {
           let chosen = null;
           if (msg.args?.tabId) {
             const t = await chrome.tabs.get(Number(msg.args.tabId)).catch(() => null);
-            if (!t || t.incognito || !isHttpUrl(t.url)) {
+            const url = effectiveTabUrl(t);
+            if (!t || t.incognito || !url) {
               throw new Error('指定标签页不存在或不是普通 HTTP(S) 网页');
             }
             chosen = t;
           } else {
             const wins = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
             const focusedWin = wins.find((w) => w.focused && !w.incognito) || wins.find((w) => !w.incognito);
-            const activeTab = focusedWin?.tabs?.find((t) => t.active && isHttpUrl(t.url));
-            const fallbackTab = focusedWin?.tabs?.find((t) => isHttpUrl(t.url));
+            const activeTab = focusedWin?.tabs?.find((t) => t.active && effectiveTabUrl(t));
+            const fallbackTab = focusedWin?.tabs?.find((t) => effectiveTabUrl(t));
             chosen = activeTab || fallbackTab;
-            if (!chosen) throw new Error('当前 Chrome 窗口没有可接入的 HTTP(S) 标签页，请先用 chrome_open_tab 打开网页');
+            if (!chosen) {
+              throw new Error('当前 Chrome 窗口没有可接入的 HTTP(S) 标签页，请先用 chrome_open_tab 打开网页');
+            }
           }
-          await shareTab(chosen, {
-            createdByAGY: false,
-            allowAnyOrigin: true,
-            initialUrl: chosen.url,
-          });
-          const waitUntil = Date.now() + 2500;
-          while (!connected && Date.now() < waitUntil) {
-            await new Promise((r) => setTimeout(r, 40));
+          // Fast path: if already connected to this exact tab, do NOT tear down the page port!
+          if (target?.id === chosen.id && connected && link) {
+            const settled = await waitForTabReady(chosen.id, 4000).catch(() => chosen);
+            result = {
+              tabId: String(settled.id),
+              url: effectiveTabUrl(settled),
+              title: (settled.title || '').slice(0, 200),
+              attached: true,
+              reused: true,
+            };
+          } else {
+            const initUrl = effectiveTabUrl(chosen);
+            await shareTab(chosen, {
+              createdByAGY: false,
+              allowAnyOrigin: true,
+              initialUrl: initUrl,
+            });
+            await Promise.all([
+              waitForTabReady(chosen.id, 4500).catch(() => chosen),
+              waitForPageConnected(2500),
+            ]);
+            const settled = await chrome.tabs.get(chosen.id).catch(() => chosen);
+            result = {
+              tabId: String(settled.id),
+              url: effectiveTabUrl(settled, initUrl),
+              title: (settled.title || '').slice(0, 200),
+              attached: true,
+            };
           }
-          result = {
-            tabId: String(chosen.id),
-            url: chosen.url,
-            title: (chosen.title || '').slice(0, 200),
-            attached: true,
-          };
         } else if (msg.op === 'openTask') {
           const url = msg.args?.url;
           if (!isHttpUrl(url)) throw new Error('仅支持打开 HTTP(S) 网页');
@@ -801,25 +1043,24 @@ function connectLauncher() {
             createdByAGY: true,
             allowAnyOrigin: true,
             initialUrl: url,
-            groupTitle: msg.args?.taskTitle || '星光指针',
+            groupTitle: msg.args?.taskTitle || 'Geminya',
           });
           await Promise.all([
             groupCreated(owner, tab, () => target === owner),
-            waitForTabReady(tab.id, 5500),
+            waitForTabReady(tab.id, 6000).catch(() => tab),
+            waitForPageConnected(2500),
           ]);
-          // Wait briefly for the page port handshake to pair
-          const waitUntil = Date.now() + 2500;
-          while (!connected && Date.now() < waitUntil) {
-            await new Promise((r) => setTimeout(r, 40));
-          }
+          const settled = await chrome.tabs.get(tab.id).catch(() => tab);
           const currentActive = (await chrome.tabs.query({ windowId: win.id, active: true }))[0]?.id;
           result = {
             tabId: String(tab.id),
+            url: effectiveTabUrl(settled, url),
+            title: (settled.title || '').slice(0, 200),
             created: true,
             sourceTabPreserved: msg.args?.active === true ? false : currentActive === prevActiveId,
           };
         } else {
-          throw new Error('未知任务指令');
+          throw new Error('未知任务指令: ' + msg.op);
         }
         port.postMessage({ type: 'reply', id: msg.id, result });
       } catch (err) {
@@ -831,7 +1072,7 @@ function connectLauncher() {
         launcher = null;
         launcherReady = false;
         clearTimeout(launcherRetry);
-        launcherRetry = setTimeout(connectLauncher, 4000);
+        launcherRetry = setTimeout(connectLauncher, 1500);
       }
     });
   } catch {
@@ -844,7 +1085,7 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: 'agy-starlight-stop',
-      title: '停止 Antigravity 星光指针共享',
+      title: '停止 Geminya 星喵光标共享',
       contexts: ['action'],
     });
   });
@@ -852,6 +1093,7 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  void restoreSession();
   connectLauncher();
 });
 
@@ -880,6 +1122,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
       }
       return {
+        extensionVersion: chrome.runtime.getManifest().version,
+        protocolVersion: PROTOCOL_VERSION,
         connected,
         launcherReady,
         activity,
@@ -898,10 +1142,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'popup:shareCurrent') {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       await shareTab(activeTab, { allowAnyOrigin: false });
-      const waitUntil = Date.now() + 2000;
-      while (!connected && Date.now() < waitUntil) {
-        await new Promise((r) => setTimeout(r, 60));
-      }
+      await waitForPageConnected(2000);
       return { ok: true, connected };
     }
     if (msg?.type === 'popup:stop') {
@@ -940,4 +1181,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
+void restoreSession();
 connectLauncher();

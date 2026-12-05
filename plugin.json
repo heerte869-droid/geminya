@@ -1,7 +1,7 @@
 {
   "name": "geminya",
   "displayName": "Geminya · 星喵光标",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Independent AI visual cursor & computer-use plugin for Antigravity: native macOS Core Animation overlay + AX/SkyLight control, standalone Chrome extension with isolated page cursor & task tabs, optional loopback CDP, and an interactive Geminya Studio.",
   "author": "heerte869-droid",
   "homepage": "https://github.com/heerte869-droid/geminya",

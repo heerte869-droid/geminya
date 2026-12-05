@@ -29,7 +29,13 @@ The suite verifies:
 - **Native Messaging Bridge**: Spawns real `scripts/browser-host.mjs` processes on both `page` and `--tasks` channels, checks 0600 permissions, rejects invalid keys, and verifies request/reply framing & busy refusal.
 - **MCP Server End-to-End**: Connects over stdio with `@modelcontextprotocol/sdk`, validates `ui://starlight-cursor/studio.html`, verifies `visibility: ["app"]` isolation on all 9 `ui_*` tools, tests pause/resume, and asserts terminal & control-plane denials.
 - **Optimization & Free-Calling Checks**: Compact native snapshot alias resolution, overlay dirty-check, multi-button batching, and Chrome auto-attach.
+- **Shadow DOM, Web Components & Live Websites**: Verifies 3-level nested Shadow DOM discovery & `composed: true` pointer/input dispatch (Colab / Lit / Material Web style), sticky-header-safe scrolling, label-overlaid custom checkboxes, in-viewport prioritization over 240 off-screen links, page-level `Escape` without `ref`, and live public websites (GitHub & interactive form POST verification).
+- **Protocol v2 & Disconnect Resilience**: Exercises real `browser-extension/worker.js` + `scripts/browser-host.mjs` + `ExtensionBridge` over Native Messaging framing, verifying protocol v2 `ping` handshake, stale-extension reload diagnostics, no redundant `attachTab`, `selectTaskTab` window activation, launcher-backed `closeTaskTab` while page ports are down, and automatic re-attach recovery.
 
-## Real-Machine Visual Continuity Verification
+## Real-Machine Visual Continuity & Multi-App Verification
 
-On macOS 14+, continuous 7-key Calculator execution (`AC → 1 → 6 → 8 → × → 3 → =`) was frame-audited across 207 consecutive active desktop frames with **207 / 207 visible frames (0 flicker frames)** and verified final output `504`.
+On macOS 14+, verified end-to-end across real desktop apps:
+
+- **Calculator**: Continuous 7-key (`168 × 3 = 504`, **207 / 207 visible frames, 0 flicker**) and 8-key (`2026 + 42 = 2068`, **2.2s**) execution, plus window-bounded ScreenCaptureKit PNG capture and bilingual Vision OCR (~234–553 ms warm).
+- **TextEdit**: Real window discovery, screenshot capture, background `AXValue` `setValue`, `selectText` range verification, and `type` replacement.
+- **Finder**: Deep AX tree observation (124 controls, `truncated: false`).

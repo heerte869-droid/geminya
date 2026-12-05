@@ -2,9 +2,20 @@
 export async function operate(input) {
   let attempted = false;
   try {
+    const samePageUrl = (a, b) => {
+      if (a === b) return true;
+      try {
+        const ua = new URL(a);
+        const ub = new URL(b);
+        return ua.origin === ub.origin && ua.pathname === ub.pathname && ua.search === ub.search;
+      } catch {
+        return false;
+      }
+    };
+
     if (
       location.origin !== input.origin ||
-      location.href !== input.url ||
+      !samePageUrl(location.href, input.url) ||
       Date.now() >= input.deadline
     ) {
       throw new Error('页面已变化或请求已过期，请重新观察');
@@ -25,6 +36,74 @@ export async function operate(input) {
       }
     };
 
+    // Walk light DOM + open Shadow DOM trees (Lit, Polymer, Material Web, Colab, YouTube, etc.)
+    function queryAllDeep(root, selector, maxDepth = 6, maxNodes = 3200) {
+      const results = [];
+      const seen = new Set();
+      let scanned = 0;
+      const walk = (node, depth) => {
+        if (!node || depth > maxDepth || scanned >= maxNodes) return;
+        let matches = [];
+        try {
+          matches = node.querySelectorAll(selector);
+        } catch {
+          return;
+        }
+        for (const el of matches) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        }
+        let all = [];
+        try {
+          all = node.querySelectorAll('*');
+        } catch {
+          return;
+        }
+        for (const el of all) {
+          if (++scanned >= maxNodes) break;
+          if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+        }
+      };
+      walk(root, 0);
+      return results;
+    }
+
+    function deepElementFromPoint(x, y) {
+      let cur = document.elementFromPoint(x, y);
+      let depth = 0;
+      while (cur && cur.shadowRoot && depth < 8) {
+        const inner = cur.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === cur) break;
+        cur = inner;
+        depth++;
+      }
+      return cur;
+    }
+
+    function shadowContains(ancestor, descendant) {
+      if (!ancestor || !descendant) return false;
+      if (ancestor === descendant) return true;
+      try {
+        if (ancestor.contains(descendant)) return true;
+      } catch {}
+      let node = descendant;
+      let steps = 0;
+      while (node && steps < 24) {
+        if (node === ancestor) return true;
+        if (node.parentNode) {
+          node = node.parentNode;
+        } else if (node instanceof ShadowRoot && node.host) {
+          node = node.host;
+        } else {
+          break;
+        }
+        steps++;
+      }
+      return false;
+    }
+
     function labelText(labelEl) {
       const walker = document.createTreeWalker(labelEl, NodeFilter.SHOW_TEXT);
       const parts = [];
@@ -41,10 +120,14 @@ export async function operate(input) {
     }
 
     function label(n) {
+      const rootNode = n.getRootNode?.() || document;
+      const byId = (id) =>
+        (typeof rootNode.getElementById === 'function' ? rootNode.getElementById(id) : null) ||
+        document.getElementById(id);
       const ids = words(n.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
       const referenced = words(
         ids
-          .map((id) => document.getElementById(id))
+          .map(byId)
           .filter(Boolean)
           .map(labelText)
           .join(' ')
@@ -56,15 +139,16 @@ export async function operate(input) {
           associated ||
           n.getAttribute('title') ||
           n.getAttribute('placeholder') ||
-          (n.matches('input[type=button],input[type=submit],input[type=reset]') ? n.value : '') ||
+          (n.matches?.('input[type=button],input[type=submit],input[type=reset]') ? n.value : '') ||
           n.innerText ||
-          n.querySelector('img')?.alt ||
+          n.textContent ||
+          n.querySelector?.('img')?.alt ||
           n.tagName
       ).slice(0, 160);
     }
 
     function roleOf(n) {
-      const explicit = n.getAttribute('role');
+      const explicit = n.getAttribute?.('role');
       if (
         explicit &&
         [
@@ -85,13 +169,17 @@ export async function operate(input) {
       ) {
         return explicit;
       }
-      if (n.matches('select')) return n.multiple || n.size > 1 ? 'listbox' : 'combobox';
-      if (n.matches('input[type=checkbox],input[type=radio]')) return n.type;
-      if (n.matches('input[type=range]')) return 'slider';
-      if (n.matches('input[type=search]')) return 'searchbox';
-      if (n.matches('a[href]')) return 'link';
-      if (n.matches('video')) return 'video';
-      if (n.matches('button,summary,input[type=button],input[type=submit],input[type=reset]')) {
+      const tag = (n.tagName || '').toLowerCase();
+      if (tag === 'select') return n.multiple || n.size > 1 ? 'listbox' : 'combobox';
+      if (n.matches?.('input[type=checkbox],input[type=radio]')) return n.type;
+      if (n.matches?.('input[type=range]')) return 'slider';
+      if (n.matches?.('input[type=search]')) return 'searchbox';
+      if (n.matches?.('a[href]')) return 'link';
+      if (tag === 'video') return 'video';
+      if (
+        n.matches?.('button,summary,input[type=button],input[type=submit],input[type=reset]') ||
+        /^(?:md-|mwc-|paper-|colab-|yt-).*(?:button|chip|tab)$/i.test(tag)
+      ) {
         return 'button';
       }
       return 'textbox';
@@ -106,8 +194,19 @@ export async function operate(input) {
       return id;
     }
 
+    function isHiddenEl(n) {
+      if (!n || !n.isConnected) return true;
+      if (n.closest?.('[inert],[hidden]')) return true;
+      const style = getComputedStyle(n);
+      if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') {
+        // Still allow opacity:0 custom checkboxes/radios overlaid by labels
+        if (!n.matches?.('input[type=checkbox],input[type=radio]')) return true;
+      }
+      return false;
+    }
+
     if (input.op === 'verifyPlayback') {
-      const players = [...document.querySelectorAll('video')];
+      const players = queryAllDeep(document, 'video');
       const v = input.expectedPlayerId
         ? players.find((el) => playerId(el) === input.expectedPlayerId)
         : players.find((el) => !el.paused) ?? players[0];
@@ -137,7 +236,7 @@ export async function operate(input) {
         v.removeEventListener('seeking', seek);
         v.removeEventListener('volumechange', checkSound);
       }
-      if (!v.isConnected || v.currentSrc !== src || location.href !== input.url) {
+      if (!v.isConnected || v.currentSrc !== src || !samePageUrl(location.href, input.url)) {
         throw new Error('Video changed during verification');
       }
       return {
@@ -161,26 +260,63 @@ export async function operate(input) {
       const headings = [];
       let truncated = false;
       let optionBudget = 160;
-      const selector =
-        'input:not([type=hidden]),textarea,select,button,summary,a[href],[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=combobox],[role=option],[role=slider],video,[contenteditable=true]';
+      const selector = [
+        'input:not([type=hidden])',
+        'textarea',
+        'select',
+        'button',
+        'summary',
+        'a[href]',
+        '[role=button]',
+        '[role=link]',
+        '[role=tab]',
+        '[role=checkbox]',
+        '[role=radio]',
+        '[role=switch]',
+        '[role=menuitem]',
+        '[role=combobox]',
+        '[role=option]',
+        '[role=slider]',
+        'video',
+        '[contenteditable=true]',
+        'md-filled-button',
+        'md-outlined-button',
+        'md-text-button',
+        'md-icon-button',
+        'md-filled-tonal-button',
+        'paper-button',
+        'mwc-button',
+        'colab-connect-button',
+        'colab-toolbar-button',
+      ].join(',');
 
-      for (const h of [...document.querySelectorAll('h1,h2,h3')].slice(0, 20)) {
-        const text = words(h.innerText).slice(0, 120);
+      for (const h of queryAllDeep(document, 'h1,h2,h3').slice(0, 24)) {
+        const text = words(h.innerText || h.textContent).slice(0, 120);
         if (text) headings.push({ level: h.tagName.toLowerCase(), text });
       }
 
-      for (const n of document.querySelectorAll(selector)) {
+      const rawCandidates = queryAllDeep(document, selector);
+      const inView = [];
+      const offView = [];
+
+      for (const n of rawCandidates) {
+        if (n.matches?.(secret) || isHiddenEl(n)) continue;
         const r = n.getBoundingClientRect();
-        if (
-          n.matches(secret) ||
-          n.closest('[inert],[hidden]') ||
-          r.width < 1 ||
-          r.height < 1 ||
-          getComputedStyle(n).visibility === 'hidden'
-        ) {
+        if (r.width < 1 || r.height < 1) continue;
+        // Skip custom web component host if its own shadowRoot already contains a native button we captured
+        if (n.shadowRoot && n.shadowRoot.querySelector('button,a[href],input,textarea,select')) {
           continue;
         }
-        if (tree.length >= 180) {
+        const visibleInViewport =
+          r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+        if (visibleInViewport) inView.push({ n, r });
+        else offView.push({ n, r });
+      }
+
+      const ordered = [...inView, ...offView];
+      const MAX_TREE = 220;
+      for (const { n, r } of ordered) {
+        if (tree.length >= MAX_TREE) {
           truncated = true;
           break;
         }
@@ -203,22 +339,22 @@ export async function operate(input) {
           const parsedHref = new URL(href);
           row.href = parsedHref.origin + parsedHref.pathname.slice(0, 180);
         }
-        if (n.matches(':disabled,[aria-disabled=true]')) row.disabled = true;
+        if (n.matches?.(':disabled,[aria-disabled=true]')) row.disabled = true;
         if (role === 'checkbox' || role === 'radio' || role === 'switch') {
           row.checked =
             'checked' in n ? n.checked : n.getAttribute('aria-checked') === 'true';
           if (n.indeterminate) row.indeterminate = true;
         }
-        if (n.hasAttribute('aria-expanded')) {
+        if (n.hasAttribute?.('aria-expanded')) {
           row.expanded = n.getAttribute('aria-expanded') === 'true';
         }
-        if (n.hasAttribute('aria-selected')) {
+        if (n.hasAttribute?.('aria-selected')) {
           row.selected = n.getAttribute('aria-selected') === 'true';
         }
         if (role === 'textbox' || role === 'searchbox') {
           row.type = n.type ?? (n.isContentEditable ? 'contenteditable' : 'text');
           if (n.readOnly) row.readOnly = true;
-          if (n.matches('input[type=email],input[type=tel],input[type=file]')) {
+          if (n.matches?.('input[type=email],input[type=tel],input[type=file]')) {
             row.hasValue = !!n.value;
           } else {
             row.value = String(n.isContentEditable ? n.innerText : n.value ?? '').slice(0, 200);
@@ -242,7 +378,7 @@ export async function operate(input) {
         tree.push(row);
       }
 
-      for (const v of [...document.querySelectorAll('video')].slice(0, 3)) {
+      for (const v of queryAllDeep(document, 'video').slice(0, 3)) {
         videos.push({
           playerId: playerId(v),
           paused: v.paused,
@@ -279,8 +415,14 @@ export async function operate(input) {
     }
 
     const s = globalThis[stateKey];
+    const snapshotFresh = (snap) =>
+      snap &&
+      snap.snapshotId === input.snapshotId &&
+      samePageUrl(snap.url, location.href) &&
+      Date.now() - snap.observedAt < 20000;
+
     if (input.op === 'scroll' && !input.ref) {
-      if (!s || s.snapshotId !== input.snapshotId || s.url !== location.href || Date.now() - s.observedAt >= 15000) {
+      if (!snapshotFresh(s)) {
         throw new Error('控件观察已过期，请重新观察');
       }
       delete globalThis[stateKey];
@@ -292,13 +434,29 @@ export async function operate(input) {
       return { scrolled: true, scrollX: Math.round(scrollX), scrollY: Math.round(scrollY) };
     }
 
+    if (input.op === 'press' && !input.ref) {
+      if (!snapshotFresh(s)) {
+        throw new Error('控件观察已过期，请重新观察');
+      }
+      delete globalThis[stateKey];
+      const targetEl = document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : document.body;
+      if (targetEl?.matches?.(secret)) {
+        throw new Error('安全输入框不可操作，请手动处理');
+      }
+      const keyName = String(input.key || '');
+      if (!keyName) throw new Error('请指定按键名称');
+      attempted = true;
+      const keyInit = buildKeyInit(keyName);
+      targetEl.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+      targetEl.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+      targetEl.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+      return { pressed: keyName };
+    }
+
     if (input.op !== 'checkVideoMute') delete globalThis[stateKey];
-    if (
-      !s ||
-      s.snapshotId !== input.snapshotId ||
-      s.url !== location.href ||
-      Date.now() - s.observedAt >= 15000
-    ) {
+    if (!snapshotFresh(s)) {
       throw new Error('控件观察已过期，请重新观察');
     }
     if (input.op === 'navigate') return { navigate: input.destination };
@@ -306,19 +464,30 @@ export async function operate(input) {
     const rec = s.nodes.get(input.ref);
     let el = rec?.n;
     if (input.op === 'follow' && rec?.href && (!el?.isConnected || safeLink(el) !== rec.href)) {
-      const alternatives = [...document.querySelectorAll('a[href]')].filter(
+      const alternatives = queryAllDeep(document, 'a[href]').filter(
         (n) => safeLink(n) === rec.href && label(n) === rec.title && n.getBoundingClientRect().width > 0
       );
       if (alternatives.length === 1) el = alternatives[0];
     }
 
+    const hasProtectedDialog = () =>
+      queryAllDeep(document, secret).some((n) => {
+        const r = n.getBoundingClientRect();
+        if (!r.width || !r.height || r.bottom <= 0 || r.top >= innerHeight) return false;
+        const at = deepElementFromPoint(
+          Math.min(innerWidth - 1, Math.max(0, r.x + r.width / 2)),
+          Math.min(innerHeight - 1, Math.max(0, r.y + r.height / 2))
+        );
+        return at === n || shadowContains(n, at);
+      });
+
     const validateTarget = () => {
       if (
+        !rec ||
         !el?.isConnected ||
-        el.matches(secret) ||
-        el.closest('[inert],[hidden]') ||
-        el.matches(':disabled,[aria-disabled=true]') ||
-        label(el) !== rec.title ||
+        el.matches?.(secret) ||
+        el.closest?.('[inert],[hidden]') ||
+        el.matches?.(':disabled,[aria-disabled=true]') ||
         roleOf(el) !== rec.role ||
         el.type !== rec.type ||
         (rec.href && safeLink(el) !== rec.href)
@@ -331,16 +500,7 @@ export async function operate(input) {
       ) {
         throw new Error('播放器或片源已变化，请重新观察');
       }
-      const protectedDialog = [...document.querySelectorAll(secret)].some((n) => {
-        const r = n.getBoundingClientRect();
-        if (!r.width || !r.height || r.bottom <= 0 || r.top >= innerHeight) return false;
-        const at = document.elementFromPoint(
-          Math.min(innerWidth - 1, Math.max(0, r.x + r.width / 2)),
-          Math.min(innerHeight - 1, Math.max(0, r.y + r.height / 2))
-        );
-        return at === n || n.contains(at);
-      });
-      if (protectedDialog) throw new Error('页面显示了登录或安全输入框，请手动处理');
+      if (hasProtectedDialog()) throw new Error('页面显示了登录或安全输入框，请手动处理');
     };
 
     validateTarget();
@@ -349,7 +509,30 @@ export async function operate(input) {
       return { elementMuted: el.muted };
     }
 
-    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    // Scroll into view safely (center if near sticky header/footer edges)
+    const preRect = el.getBoundingClientRect();
+    const nearEdge =
+      preRect.top < 80 || preRect.bottom > innerHeight - 60 || preRect.left < 0 || preRect.right > innerWidth;
+    el.scrollIntoView({
+      block: nearEdge ? 'center' : 'nearest',
+      inline: 'nearest',
+      behavior: 'instant',
+    });
+
+    const hitMatches = (targetEl, hitEl) => {
+      if (!hitEl) return false;
+      if (targetEl === hitEl || shadowContains(targetEl, hitEl) || shadowContains(hitEl, targetEl)) {
+        return true;
+      }
+      if (targetEl.labels && Array.from(targetEl.labels).some((l) => l === hitEl || shadowContains(l, hitEl))) {
+        return true;
+      }
+      // Custom checkbox/radio overlaid by sibling label wrapper inside same label
+      const closestLabel = targetEl.closest?.('label');
+      if (closestLabel && shadowContains(closestLabel, hitEl)) return true;
+      return false;
+    };
+
     const validateHit = () => {
       if (
         ['click', 'doubleClick', 'hover', 'fill', 'type', 'follow', 'submit', 'selectOption', 'setChecked'].includes(
@@ -360,8 +543,8 @@ export async function operate(input) {
         if (r.width <= 0 || r.height <= 0) throw new Error('目标已隐藏，请重新观察');
         const cx = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
         const cy = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
-        const at = document.elementFromPoint(cx, cy);
-        if (!at || !(el === at || el.contains(at))) throw new Error('目标被遮挡，请重新观察');
+        const at = deepElementFromPoint(cx, cy);
+        if (!hitMatches(el, at)) throw new Error('目标被遮挡，请重新观察');
       }
     };
     validateHit();
@@ -385,16 +568,16 @@ export async function operate(input) {
         await cursor.arrive(el, input.shareKey, withRipple);
         if (
           !active() ||
-          location.href !== input.url ||
+          !samePageUrl(location.href, input.url) ||
           Date.now() >= input.deadline ||
-          Date.now() - s.observedAt >= 15000
+          Date.now() - s.observedAt >= 20000
         ) {
           throw new Error('目标已变化，请重新观察');
         }
         validateTarget();
         validateHit();
         const after = el.getBoundingClientRect();
-        if (['x', 'y', 'width', 'height'].some((k) => Math.abs(after[k] - before[k]) >= 1)) {
+        if (['x', 'y', 'width', 'height'].some((k) => Math.abs(after[k] - before[k]) >= 4)) {
           throw new Error('目标位置已变化，请重新观察');
         }
       } else {
@@ -402,7 +585,7 @@ export async function operate(input) {
       }
     }
 
-    if (!active() || !el.isConnected || location.href !== input.url || Date.now() >= input.deadline) {
+    if (!active() || !el.isConnected || !samePageUrl(location.href, input.url) || Date.now() >= input.deadline) {
       throw new Error('目标已变化，请重新观察');
     }
     if (input.op === 'follow') {
@@ -410,30 +593,86 @@ export async function operate(input) {
       return { navigate: rec.href };
     }
 
-    const fireChanges = () => {
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+    const fireChanges = (insertedText) => {
+      try {
+        el.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: 'insertText',
+            data: typeof insertedText === 'string' ? insertedText : null,
+          })
+        );
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     };
 
+    const pointerOpts = () => {
+      const r = el.getBoundingClientRect();
+      return {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX: Math.round(r.left + r.width / 2),
+        clientY: Math.round(r.top + r.height / 2),
+        button: 0,
+        buttons: 1,
+        view: window,
+      };
+    };
+
+    function buildKeyInit(key) {
+      const map = {
+        Enter: { code: 'Enter', keyCode: 13 },
+        Escape: { code: 'Escape', keyCode: 27 },
+        Tab: { code: 'Tab', keyCode: 9 },
+        Backspace: { code: 'Backspace', keyCode: 8 },
+        ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+        ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+        ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+        ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+        ' ': { code: 'Space', keyCode: 32 },
+        Space: { key: ' ', code: 'Space', keyCode: 32 },
+      };
+      const extra = map[key] || {};
+      return {
+        key: extra.key || key,
+        code: extra.code || (key.length === 1 ? `Key${key.toUpperCase()}` : key),
+        keyCode: extra.keyCode || 0,
+        which: extra.keyCode || 0,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      };
+    }
+
     switch (input.op) {
-      case 'click':
+      case 'click': {
         attempted = true;
+        const opts = pointerOpts();
+        el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, isPrimary: true }));
+        el.dispatchEvent(new MouseEvent('mousedown', opts));
+        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0, pointerId: 1, isPrimary: true }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
         el.click();
         break;
-      case 'doubleClick':
+      }
+      case 'doubleClick': {
         attempted = true;
-        el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, view: window }));
+        const opts = pointerOpts();
+        el.dispatchEvent(new MouseEvent('mousedown', { ...opts, detail: 1 }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0, detail: 1 }));
+        el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0, detail: 1 }));
+        el.dispatchEvent(new MouseEvent('mousedown', { ...opts, detail: 2 }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0, detail: 2 }));
+        el.dispatchEvent(new MouseEvent('dblclick', { ...opts, buttons: 0, detail: 2 }));
         break;
+      }
       case 'hover': {
         attempted = true;
-        const r = el.getBoundingClientRect();
-        const opts = {
-          bubbles: true,
-          cancelable: true,
-          clientX: r.left + r.width / 2,
-          clientY: r.top + r.height / 2,
-          view: window,
-        };
+        const opts = { ...pointerOpts(), buttons: 0 };
         el.dispatchEvent(new PointerEvent('pointerover', opts));
         el.dispatchEvent(new PointerEvent('pointerenter', { ...opts, bubbles: false }));
         el.dispatchEvent(new MouseEvent('mouseover', opts));
@@ -518,7 +757,7 @@ export async function operate(input) {
           el.focus();
           const next = input.op === 'type' ? (el.innerText || '') + input.text : input.text;
           el.innerText = next;
-          fireChanges();
+          fireChanges(input.text);
           return { fieldVerified: el.isConnected && el.innerText === next, changed: true };
         }
         const types = [
@@ -551,14 +790,14 @@ export async function operate(input) {
         attempted = true;
         el.focus();
         Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, nextValue);
-        fireChanges();
+        fireChanges(input.text);
         return { fieldVerified: el.isConnected && el.value === nextValue, changed: true };
       }
       case 'press': {
         if (typeof input.key !== 'string' || !input.key) throw new Error('请指定按键名称');
         attempted = true;
         el.focus();
-        const keyInit = { key: input.key, bubbles: true, cancelable: true };
+        const keyInit = buildKeyInit(input.key);
         el.dispatchEvent(new KeyboardEvent('keydown', keyInit));
         el.dispatchEvent(new KeyboardEvent('keypress', keyInit));
         el.dispatchEvent(new KeyboardEvent('keyup', keyInit));

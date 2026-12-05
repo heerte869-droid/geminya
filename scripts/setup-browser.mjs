@@ -222,7 +222,15 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   try {
     const activePointer = path.join(DEFAULT_DATA_DIR, '.active-data-dir');
     const saved = (await fs.readFile(activePointer, 'utf8')).trim();
-    if (saved && path.isAbsolute(saved)) dataDir = saved;
+    const tmpRoot = await fs.realpath(os.tmpdir()).catch(() => os.tmpdir());
+    const relTmp = saved ? path.relative(tmpRoot, saved) : '';
+    const isTemp =
+      (relTmp !== '' && !relTmp.startsWith('..') && !path.isAbsolute(relTmp)) ||
+      /^\/(?:private\/)?(?:tmp|var\/folders)\//.test(saved);
+    if (saved && path.isAbsolute(saved) && !isTemp) {
+      const st = await fs.stat(saved).catch(() => null);
+      if (st?.isDirectory()) dataDir = saved;
+    }
   } catch {
     // use default
   }

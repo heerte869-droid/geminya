@@ -54,7 +54,7 @@ let peer;
 let closed = false;
 let paired = false;
 let timer;
-let backoff = 300;
+let backoff = 200;
 let buffer = Buffer.alloc(0);
 let reconnectDeadline = Date.now() + 4800;
 
@@ -84,7 +84,7 @@ function lost() {
     dial,
     launcher ? backoff : Math.min(backoff, Math.max(0, reconnectDeadline - Date.now()))
   );
-  backoff = Math.min(backoff * 2, 5000);
+  backoff = Math.min(backoff * 2, 1500);
 }
 
 async function dial() {
@@ -94,7 +94,7 @@ async function dial() {
     const next = net.createConnection(config.socket);
     peer = next;
     next.on('connect', () => {
-      backoff = 300;
+      backoff = 200;
       writeLine(next, {
         type: 'hello',
         key: config.key,

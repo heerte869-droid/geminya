@@ -59,6 +59,8 @@ run('/usr/bin/xcrun', [
   '-framework',
   'Vision',
   '-framework',
+  'CoreML',
+  '-framework',
   'UniformTypeIdentifiers',
   ...HELPER_SOURCES.map((f) => path.join(root, 'native', f)),
   '-o',
@@ -75,7 +77,7 @@ await writeFile(
 <key>CFBundleDisplayName</key><string>Starlight Cursor Helper</string>
 <key>CFBundleExecutable</key><string>starlight-helper</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>

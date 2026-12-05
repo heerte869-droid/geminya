@@ -293,7 +293,11 @@ export const TOOLS = [
         },
         screenshot: {
           type: 'boolean',
-          description: 'Capture a viewport PNG screenshot (active tab only; hides cursor automatically).',
+          description: 'Capture a viewport PNG screenshot (active tab only unless activate=true; hides cursor automatically).',
+        },
+        activate: {
+          type: 'boolean',
+          description: 'If true with screenshot=true, briefly activate a background task tab so captureVisibleTab succeeds.',
         },
       },
       additionalProperties: false,
@@ -348,6 +352,10 @@ export const TOOLS = [
         amount: { type: 'number' },
         url: { type: 'string' },
         targetTabId: { type: 'string' },
+        focus: {
+          type: 'boolean',
+          description: 'For selectTaskTab: whether to focus/activate the tab in Chrome (default true).',
+        },
         muted: { type: 'boolean' },
         steps: {
           type: 'array',
@@ -576,6 +584,7 @@ export function createMcpServer(coord = coordinator) {
           const res = await coord.chromeObserve({
             screenshot: args.screenshot === true,
             tabId: args.tabId,
+            activate: args.activate === true,
             signal,
           });
           return okJson(res, res?.snapshot?.image);

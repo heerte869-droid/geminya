@@ -172,9 +172,12 @@ function renderState(next) {
     offline: ['warn', '等待打开 Chrome'],
     not_connected: ['', '未连接'],
   };
-  const [cls, txt] = extLabelMap[ext.connectionState] || ['', '未连接'];
+  const [cls, txt] = ext.needsReload
+    ? ['warn', '需在 Chrome 刷新扩展']
+    : extLabelMap[ext.connectionState] || ['', '未连接'];
   if (cls) chromeBadge.classList.add(cls);
-  el('chromeBadgeText').textContent = txt;
+  const verTag = ext.extensionVersion && !ext.needsReload ? ` v${ext.extensionVersion}` : '';
+  el('chromeBadgeText').textContent = txt + verTag;
   el('extPathInput').value = ext.extensionDir || '';
   el('openChromeExtBtn').disabled = !ext.autoReady;
 

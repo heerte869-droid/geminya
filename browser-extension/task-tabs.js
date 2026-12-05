@@ -19,7 +19,7 @@ export async function groupNewTab(owner, tab, valid) {
         tabIds: [tab.id],
       });
       await chrome.tabGroups.update(groupId, {
-        title: owner.groupTitle || '星光指针',
+        title: owner.groupTitle || 'Geminya',
         color: GROUP_COLOR,
       });
     }

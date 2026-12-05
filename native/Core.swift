@@ -4,6 +4,7 @@ import AppKit
 import ApplicationServices
 import ScreenCaptureKit
 import Vision
+import CoreML
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -597,11 +598,11 @@ final class NativeEngine: @unchecked Sendable {
             let capture=try captureWindow(rec)
             try state.check(generation); _=try revalidate(rec)
             if p["screenshot"] as? Bool == true { out["image"]=capture.image }
-            if p["ocr"] as? Bool == true { out["ocr"]=try recognize(capture.cgImage,frame:rec.frame) }
+            if p["ocr"] as? Bool == true { out["ocr"]=try recognize(capture.pngData,frame:rec.frame) }
         }
         return out
     }
-    struct Capture { let cgImage:CGImage; let image:[String:Any] }
+    struct Capture { let cgImage:CGImage; let pngData:Data; let image:[String:Any] }
     func assertCaptureSafety(_ s:SnapshotRecord) throws {
         _=try revalidate(s)
         var queue:[(AXUIElement,Int)]=[(s.window,0)];var cursor=0;var visited=AXIdentitySet()
@@ -649,12 +650,19 @@ final class NativeEngine: @unchecked Sendable {
         guard let destination=CGImageDestinationCreateWithData(data as CFMutableData,UTType.png.identifier as CFString,1,nil) else { throw NativeError("capture_failed","PNG encoder unavailable") }
         CGImageDestinationAddImage(destination,image,nil)
         guard CGImageDestinationFinalize(destination),data.length<=1024*1024 else { throw NativeError("capture_limit","PNG exceeds 1MB; reduce the target window size") }
-        return Capture(cgImage:image,image:["base64":(data as Data).base64EncodedString(),"mediaType":"image/png","width":image.width,"height":image.height,"pointWidth":s.frame.width,"pointHeight":s.frame.height])
+        let pngData = data as Data
+        return Capture(cgImage:image,pngData:pngData,image:["base64":pngData.base64EncodedString(),"mediaType":"image/png","width":image.width,"height":image.height,"pointWidth":s.frame.width,"pointHeight":s.frame.height])
     }
-    func recognize(_ image:CGImage,frame:CGRect) throws -> [[String:Any]] {
+    func recognize(_ pngData:Data,frame:CGRect) throws -> [[String:Any]] {
         let request=VNRecognizeTextRequest(); request.recognitionLevel = .accurate; request.usesLanguageCorrection=false
         request.recognitionLanguages=["zh-Hans","en-US"]
-        try VNImageRequestHandler(cgImage:image,options:[:]).perform([request])
+        request.usesCPUOnly = true
+        if #available(macOS 14.0, *) {
+            if let cpu = MLComputeDevice.allComputeDevices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                request.setComputeDevice(cpu, for: .main)
+            }
+        }
+        try VNImageRequestHandler(data:pngData,options:[:]).perform([request])
         return (request.results ?? []).prefix(500).compactMap { item in
             guard let candidate=item.topCandidates(1).first else { return nil }
             let box=item.boundingBox

@@ -1,6 +1,6 @@
 {
   "name": "geminya",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": false,
   "type": "module",
   "description": "Geminya: independent visual AI cursor & computer-use plugin for Antigravity (macOS Core Animation overlay + standalone Chrome extension + optional CDP + MCP App Studio).",
