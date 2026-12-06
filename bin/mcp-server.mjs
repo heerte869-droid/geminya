@@ -168,7 +168,7 @@ export const TOOLS = [
     name: 'native_observe',
     title: '观察 macOS 窗口控件',
     description:
-      'Observe the Accessibility tree of a macOS application window with opaque elementRefs, roles, titles, values, frames, and optional window-bounded screenshot/OCR. Snapshots expire after 15 seconds.',
+      'Observe the Accessibility tree of a macOS application window with opaque elementRefs, roles, titles, values, frames, and optional window-bounded screenshot/OCR. Snapshots expire after 45 seconds.',
     inputSchema: {
       type: 'object',
       required: ['bundleId'],

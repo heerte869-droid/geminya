@@ -16,11 +16,18 @@ When the user wants to configure cursor size, artwork variant (`large` / `mini`)
 
 ## macOS Native App Workflow
 
-1. Call `cursor_status` to check helper readiness and macOS permissions (`accessibility`, `screenCapture`). If a permission is missing, instruct the user to grant it in the **星光指针** Studio panel (the model cannot trigger OS permission prompts directly).
-2. Discover the exact application `bundleId` via `native_apps` (optionally passing `query`). Never guess third-party bundle IDs. If the app is not running, launch it with `native_open_app`.
-3. Inspect the target window using `native_observe { bundleId, windowId?, screenshot?: false }`. Prefer AX `elementRef` over raw coordinates. Snapshots expire after **15 seconds**.
-4. Perform actions with `native_action` (`click`, `doubleClick`, `rightClick`, `type`, `setValue`, `press`, `scroll`, `drag`, `selectText`, `axAction`, `wait`) or use `native_click_button { bundleId, name }` for a single button — and pass `names: [...]` (up to 16 button names) for consecutive multi-button sequences in ONE fast call with continuous smooth Gemini酱 cursor motion!
-5. Verify the returned `dispatch.verified` and post-action snapshot. Do not blindly retry uncertain dispatches after a timeout or cancellation; observe first.
+1. Call `cursor_status` to check helper readiness and macOS permissions (`accessibility`, `screenCapture`, `inputMonitoring`). If a permission is missing, instruct the user to grant it in the **星光指针** Studio panel (the model cannot trigger OS permission prompts directly).
+2. **Choose the right surface first**:
+   - For **web apps and websites** (e.g., Bilibili, GitHub, Notion Web, dashboards), **always prefer the Standalone Chrome Extension** (`chrome_observe` / `chrome_action` with `batch`) over Electron desktop wrappers — it runs 100% in background without stealing foreground focus and handles dropdowns, Shadow DOM, and forms reliably.
+   - Use `native_*` tools for **native macOS apps** (Calculator, Notes, TextEdit, Finder, etc.) or desktop-only workflows.
+3. Discover the exact application `bundleId` via `native_apps` (optionally passing `query`). Never guess third-party bundle IDs. If the app is not running, launch it silently with `native_open_app` (never steals foreground).
+4. Inspect the target window using `native_observe { bundleId, windowId?, screenshot?: false }`. Prefer AX `elementRef` over raw coordinates. Snapshots expire after **45 seconds** (revalidated live on every action).
+5. **Fast, continuous, non-disruptive execution**:
+   - **Never steal the user's foreground window**: never run `osascript` `activate`/`set frontmost` behind the user's back, and never pass `mode: "foreground"` unless the user explicitly enabled foreground mode in Studio.
+   - Prefer `setValue` for whole-field text entry in macOS/Electron inputs (works 100% in background).
+   - For consecutive clicks or multi-step form filling on the same window, prefer `native_click_button { bundleId, names: [...] }` (up to 16 buttons) or `native_action { action: "batch", steps: [...] }` (up to 20 steps; only step 0 may pass `elementRef`) so the Gemini酱 cursor stays visible and glides continuously at full speed without pauses between model turns.
+   - Note for Electron desktop wrappers: `setValue` and `scroll` work in pure background, while inactive Electron `<webview>` clicks or macOS file-picker sheets (`NSOpenPanel`) may require the user to focus that window first — ask the user before switching focus.
+6. Verify the returned `dispatch.verified` and post-action snapshot. Do not blindly retry uncertain dispatches after a timeout or cancellation; observe first.
 
 ## Standalone Chrome Extension Workflow
 

@@ -42,6 +42,9 @@ for (const item of ITEMS) {
 }
 
 await fs.chmod(path.join(DEST, 'bin', 'mcp-server.mjs'), 0o755);
+await fs
+  .chmod(path.join(DEST, 'native', 'build', 'Starlight Cursor.app', 'Contents', 'MacOS', 'starlight-helper'), 0o755)
+  .catch(() => {});
 const registered = await registerAvailableBrowsers({ dataDir: DATA_DIR });
 
 console.log(`Installed Geminya plugin to: ${DEST}`);
