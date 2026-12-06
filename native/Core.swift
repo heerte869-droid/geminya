@@ -65,22 +65,32 @@ final class SafetyState: @unchecked Sendable {
     private let inputScopeLock=NSLock()
     private var inputScopeGeneration:UInt64=0
     private var rawInputGeneration:UInt64?
+    private var backgroundTargetFrame:CGRect?
     // Called with the safety lock held; the event tap reads only this short lock.
     private func resetInputScope() {
-        inputScopeLock.lock();inputScopeGeneration=_generation;rawInputGeneration=nil;inputScopeLock.unlock()
+        inputScopeLock.lock();inputScopeGeneration=_generation;rawInputGeneration=nil;backgroundTargetFrame=nil;inputScopeLock.unlock()
     }
-    func beginRawInput(_ expected:UInt64) throws {
+    func beginRawInput(_ expected:UInt64,backgroundFrame:CGRect?=nil) throws {
         lock.lock();defer{lock.unlock()}
         guard !_paused,expected==_generation else {throw NativeError("cancelled","Raw input was invalidated")}
-        inputScopeLock.lock();rawInputGeneration=expected;inputScopeLock.unlock()
+        inputScopeLock.lock();rawInputGeneration=expected;backgroundTargetFrame=backgroundFrame;inputScopeLock.unlock()
     }
     func endRawInput(_ expected:UInt64) {
         inputScopeLock.lock();defer{inputScopeLock.unlock()}
-        if rawInputGeneration==expected {rawInputGeneration=nil}
+        if rawInputGeneration==expected {rawInputGeneration=nil;backgroundTargetFrame=nil}
     }
-    func interruptionTicket(isEscape:Bool,force:Bool=false)->UInt64? {
+    func interruptionTicket(isEscape:Bool,force:Bool=false,isClick:Bool=false,location:CGPoint?=nil)->UInt64? {
         inputScopeLock.lock();defer{inputScopeLock.unlock()}
-        return isEscape || force || rawInputGeneration==inputScopeGeneration ? inputScopeGeneration : nil
+        if isEscape || force { return inputScopeGeneration }
+        guard rawInputGeneration==inputScopeGeneration else { return nil }
+        if let bgFrame=backgroundTargetFrame {
+            // In background SkyLight mode, let the human freely type and move the mouse
+            // in other foreground apps; only Escape or a physical click inside the target
+            // background window interrupts.
+            if isClick,let pt=location,bgFrame.contains(pt) { return inputScopeGeneration }
+            return nil
+        }
+        return inputScopeGeneration
     }
     func shouldInterruptHumanInput(isEscape:Bool)->Bool {interruptionTicket(isEscape:isEscape) != nil}
     func interruptIfCurrent(_ expected:UInt64)->Bool {
@@ -338,13 +348,13 @@ struct SnapshotRecord {
 final class SnapshotStore {
     private var snapshots:[String:SnapshotRecord]=[:]
     func put(_ snapshot: SnapshotRecord) {
-        snapshots=snapshots.filter { millis()-$0.value.at<15000 && $0.value.bundle != snapshot.bundle }
+        snapshots=snapshots.filter { millis()-$0.value.at<45000 && $0.value.bundle != snapshot.bundle }
         if snapshots.count>=32, let oldest=snapshots.min(by:{$0.value.at<$1.value.at})?.key { snapshots.removeValue(forKey:oldest) }
         snapshots[snapshot.id]=snapshot
     }
     func get(_ id:String, bundle:String, generation:UInt64, now:Double=millis()) throws -> SnapshotRecord {
         guard let s=snapshots[id],s.bundle==bundle else { throw NativeError("stale_snapshot","Snapshot is not current for this target") }
-        guard now>=s.at,now-s.at<=15000,s.generation==generation else { throw NativeError("stale_snapshot","Snapshot expired or was cancelled") }
+        guard now>=s.at,now-s.at<=45000,s.generation==generation else { throw NativeError("stale_snapshot","Snapshot expired or was cancelled") }
         return s
     }
     func consume(_ id:String) { snapshots.removeValue(forKey:id) }
@@ -573,7 +583,7 @@ final class NativeEngine: @unchecked Sendable {
     }
     func revalidate(_ s:SnapshotRecord, element:ElementRecord?=nil) throws -> WindowTarget {
         try state.check(s.generation)
-        guard millis()-s.at<=15000 else { throw NativeError("stale_snapshot","Snapshot expired") }
+        guard millis()-s.at<=45000 else { throw NativeError("stale_snapshot","Snapshot expired") }
         let t=try target(s.bundle,s.windowID)
         guard t.app.processIdentifier==s.pid,processStartIdentity(for:t.app)==s.processStart,CFEqual(t.element,s.window),sameRect(t.frame,s.frame) else { throw NativeError("stale_snapshot","Target process, window identity, or geometry changed") }
         try assertControlPlane(t.element,bundle:s.bundle,denied:s.deniedOrigins)
@@ -748,9 +758,26 @@ final class NativeEngine: @unchecked Sendable {
         let data=NSMutableData()
         guard let destination=CGImageDestinationCreateWithData(data as CFMutableData,UTType.png.identifier as CFString,1,nil) else { throw NativeError("capture_failed","PNG encoder unavailable") }
         CGImageDestinationAddImage(destination,image,nil)
-        guard CGImageDestinationFinalize(destination),data.length<=1024*1024 else { throw NativeError("capture_limit","PNG exceeds 1MB; reduce the target window size") }
-        let pngData = data as Data
-        return Capture(cgImage:image,pngData:pngData,image:["base64":pngData.base64EncodedString(),"mediaType":"image/png","width":image.width,"height":image.height,"pointWidth":s.frame.width,"pointHeight":s.frame.height])
+        var encodedData:Data?
+        var mediaType="image/png"
+        if CGImageDestinationFinalize(destination),data.length<=1024*1024 {
+            encodedData=data as Data
+        } else {
+            // Colorful Retina windows (e.g. media apps) can exceed 1MB as PNG; fall back
+            // to high-quality JPEG so capture stays bounded under 1MB without failing.
+            for quality in [0.82, 0.65] {
+                let jpg=NSMutableData()
+                guard let jpgDest=CGImageDestinationCreateWithData(jpg as CFMutableData,UTType.jpeg.identifier as CFString,1,nil) else { continue }
+                CGImageDestinationAddImage(jpgDest,image,[kCGImageDestinationLossyCompressionQuality:quality] as CFDictionary)
+                if CGImageDestinationFinalize(jpgDest),jpg.length<=1024*1024 {
+                    encodedData=jpg as Data
+                    mediaType="image/jpeg"
+                    break
+                }
+            }
+        }
+        guard let finalData=encodedData else { throw NativeError("capture_limit","Screenshot exceeds 1MB even after JPEG compression; reduce the target window size") }
+        return Capture(cgImage:image,pngData:finalData,image:["base64":finalData.base64EncodedString(),"mediaType":mediaType,"width":image.width,"height":image.height,"pointWidth":s.frame.width,"pointHeight":s.frame.height])
     }
     func recognize(_ pngData:Data,frame:CGRect) throws -> [[String:Any]] {
         let request=VNRecognizeTextRequest(); request.recognitionLevel = .accurate; request.usesLanguageCorrection=false
@@ -811,6 +838,14 @@ func inputInterruptionSelfTest() throws -> Int {
     try expect(!state.interruptIfCurrent(oldTicket),"late input event cannot cancel a newer explicit resume")
     let currentTicket=state.interruptionTicket(isEscape:true)!
     try expect(state.interruptIfCurrent(currentTicket) && state.paused,"current Escape cancels without holding the event tap")
+    try state.resume();let bgGen=state.generation
+    let bgRect=CGRect(x:200,y:100,width:800,height:600)
+    try state.beginRawInput(bgGen,backgroundFrame:bgRect)
+    try expect(state.interruptionTicket(isEscape:false,isClick:false,location:CGPoint(x:50,y:50)) == nil,"background SkyLight coexists with human mouse/typing in other apps")
+    try expect(state.interruptionTicket(isEscape:false,isClick:true,location:CGPoint(x:50,y:50)) == nil,"physical click in another foreground app does not kill background SkyLight")
+    try expect(state.interruptionTicket(isEscape:false,isClick:true,location:CGPoint(x:400,y:300)) != nil,"physical click inside target background window interrupts immediately")
+    try expect(state.interruptionTicket(isEscape:true) != nil,"Escape always interrupts background SkyLight")
+    state.endRawInput(bgGen)
     return passed
 }
 // Pure non-GUI self tests: no AX queries, TCC prompts, capture, or synthesized input.

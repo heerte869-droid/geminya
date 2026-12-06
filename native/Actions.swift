@@ -471,8 +471,9 @@ final class WhaleEvents {
             let monitor=Unmanaged<WhaleEvents>.fromOpaque(raw).takeUnretainedValue()
             let disabled=type == .tapDisabledByTimeout || type == .tapDisabledByUserInput
             let escape=type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode)==53
+            let isClick=type == .leftMouseDown || type == .rightMouseDown
             if disabled || event.getIntegerValueField(.eventSourceUserData) != WhaleEvents.tag {
-                if let ticket=monitor.state.interruptionTicket(isEscape:escape,force:disabled) {
+                if let ticket=monitor.state.interruptionTicket(isEscape:escape,force:disabled,isClick:isClick,location:event.location) {
                     // Never block the system event-tap thread on AX dispatch or
                     // cleanup. A later explicit resume invalidates an old ticket.
                     monitor.cancellation.async { [weak monitor] in

@@ -67,7 +67,9 @@ final class SkyLightBridge {
 extension NativeEngine {
     func backgroundPreflight(_ s:SnapshotRecord,_ t:WindowTarget,keyboard:Bool,verifyRawFocus:Bool=true,generation:UInt64) throws {
         try privateInput.require(s.bundle,keyboard:keyboard)
-        try state.beginRawInput(generation)
+        // When target app is in background, allow human typing/mousing in other apps
+        // while keeping global Escape + clicks inside target window as instant stops.
+        try state.beginRawInput(generation,backgroundFrame:t.app.isActive ? nil : s.frame)
         guard CGPreflightListenEventAccess() else {throw NativeError("permission_denied","Targeted raw input requires Input Monitoring for human-input cancellation")}
         let monitoring=DispatchQueue.main.sync {()->Bool in
             if eventMonitor == nil {eventMonitor=WhaleEvents(state:state,onPause:{[weak self] in self?.pausedNotification?()})}
@@ -106,9 +108,14 @@ extension NativeEngine {
             state.pause();state.releaseOwnInputs();pausedNotification?()
             throw NativeError("foreground_changed","Target app changed foreground as a side effect; control paused")
         }
-        if let cursor,let after=CGEvent(source:nil)?.location,(abs(cursor.x-after.x)>0.5 || abs(cursor.y-after.y)>0.5) {
-            state.pause();state.releaseOwnInputs();pausedNotification?()
-            throw NativeError("cursor_changed","Cursor changed during targeted dispatch; control paused without restoring user cursor")
+        if let cursor,let after=CGEvent(source:nil)?.location {
+            let targetPt=event.location
+            let warpedToTarget = hypot(after.x-targetPt.x,after.y-targetPt.y)<=2.0 && hypot(cursor.x-targetPt.x,cursor.y-targetPt.y)>10.0
+            let unexpectedForegroundMove = t.app.isActive && (abs(cursor.x-after.x)>0.5 || abs(cursor.y-after.y)>0.5)
+            if warpedToTarget || unexpectedForegroundMove {
+                state.pause();state.releaseOwnInputs();pausedNotification?()
+                throw NativeError("cursor_changed","Cursor changed during targeted dispatch; control paused without restoring user cursor")
+            }
         }
     }
     func targetedPointer(_ phase:PointerPhase,point:CGPoint,button:String,count:Int,group:Int64,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
