@@ -39,6 +39,9 @@ function applyTheme(ctx) {
   }
 }
 
+let stageCurPos = null;
+let stageCurAnim = null;
+
 function updatePlaygroundCursor(x, y, { animate = true, click = false } = {}) {
   const cfg = state?.config;
   const cursor = el('stageCursor');
@@ -58,18 +61,78 @@ function updatePlaygroundCursor(x, y, { animate = true, click = false } = {}) {
     img.src = variant === 'mini' ? ASSETS.mini : ASSETS.large;
     img.dataset.variant = variant;
   }
+  img.style.transformOrigin = `${(hs.hotspotX * 100).toFixed(2)}% ${(hs.hotspotY * 100).toFixed(2)}%`;
   cursor.style.width = size + 'px';
   cursor.style.height = size + 'px';
 
   const left = x - size * hs.hotspotX;
   const top = y - size * hs.hotspotY;
-  const smooth = animate && !cfg.reducedMotion;
-  cursor.style.transition = smooth
-    ? 'transform 185ms cubic-bezier(.333, 0, .667, 1)'
-    : 'none';
-  cursor.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+  const smooth = animate && !cfg.reducedMotion && typeof cursor.animate === 'function';
+
+  if (stageCurAnim) {
+    try { stageCurAnim.cancel(); } catch {}
+    stageCurAnim = null;
+  }
+  cursor.style.transition = 'none';
+
+  if (smooth && stageCurPos) {
+    const dx = left - stageCurPos.x;
+    const dy = top - stageCurPos.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist >= 3) {
+      const bend = dist >= 24 ? Math.min(14, dist * 0.08) * (dx >= 0 ? -1 : 1) : 0;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const cx = (stageCurPos.x + left) / 2 + nx * bend;
+      const cy = (stageCurPos.y + top) / 2 + ny * bend;
+      const maxTilt = dist >= 36 ? Math.max(-5, Math.min(5, dx * 0.012)) : 0;
+      const frames = [];
+      for (let i = 0; i <= 24; i++) {
+        const u = i / 24;
+        const quadIO = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+        const cubicOut = 1 - Math.pow(1 - u, 3);
+        const t = 0.62 * quadIO + 0.38 * cubicOut;
+        const mt = 1 - t;
+        const px = mt * mt * stageCurPos.x + 2 * mt * t * cx + t * t * left;
+        const py = mt * mt * stageCurPos.y + 2 * mt * t * cy + t * t * top;
+        const tilt = Math.sin(u * Math.PI) * maxTilt;
+        frames.push({
+          transform: `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) rotate(${tilt.toFixed(2)}deg)`,
+          offset: u,
+        });
+      }
+      const dur = Math.min(340, Math.max(190, 145 + dist * 0.28));
+      const anim = cursor.animate(frames, { duration: dur, easing: 'linear', fill: 'forwards' });
+      stageCurAnim = anim;
+      anim.onfinish = () => {
+        if (stageCurAnim === anim) {
+          cursor.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+          try { anim.cancel(); } catch {}
+          stageCurAnim = null;
+        }
+      };
+    } else {
+      cursor.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+    }
+  } else {
+    cursor.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+  }
+  stageCurPos = { x: left, y: top };
 
   if (click && !cfg.reducedMotion) {
+    if (typeof img.animate === 'function') {
+      try {
+        img.animate(
+          [
+            { transform: 'scale(1)' },
+            { transform: 'scale(0.89)', offset: 0.34 },
+            { transform: 'scale(1.03)', offset: 0.74 },
+            { transform: 'scale(1)' },
+          ],
+          { duration: 145, easing: 'cubic-bezier(0.25, 0.85, 0.25, 1)', fill: 'none' }
+        );
+      } catch {}
+    }
     const ripple = el('stageRipple');
     ripple.style.left = x + 'px';
     ripple.style.top = y + 'px';
@@ -144,6 +207,26 @@ function renderState(next) {
   // Switches
   el('screenshotsToggle').checked = cfg.screenshots !== false;
   el('skylightToggle').checked = cfg.privateSkyLight === true;
+
+  // SkyLight live hardware compatibility tag & diagnostics
+  const pi = state.native?.privateInput;
+  const skyTag = el('skylightSupportTag');
+  const skyDiag = el('skylightDiagLine');
+  if (skyTag && skyDiag) {
+    if (pi?.available) {
+      skyTag.className = 'mini-tag ok';
+      skyTag.textContent = cfg.privateSkyLight ? '已启用 · 支持' : '本机支持';
+      skyDiag.textContent = `本机状态：macOS ${pi.osVersion || '27+'} · SkyLight 符号已就绪（当前${pi.enabled ? '已开启' : '未开启'}）`;
+    } else if (pi) {
+      skyTag.className = 'mini-tag warn';
+      skyTag.textContent = '系统不支持';
+      skyDiag.textContent = `本机状态：macOS ${pi.osVersion || '未知'} · 当前系统未满足 macOS 27+ 窗口局部坐标协议，仅使用官方 AX 通道`;
+    } else {
+      skyTag.className = 'mini-tag';
+      skyTag.textContent = '待检测';
+      skyDiag.textContent = '本机状态：点击右上角「刷新状态」可实时探测 SkyLight 符号支持度';
+    }
+  }
 
   // Native helper & permissions
   const nat = state.native || {};
@@ -379,6 +462,19 @@ function wireUI() {
   el('skylightToggle').addEventListener('change', (e) => {
     commitSettings({ privateSkyLight: e.target.checked });
   });
+
+  // Info (i) explanation buttons
+  for (const btn of document.querySelectorAll('.info-btn[data-info]')) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const targetId = btn.dataset.info;
+      const drawer = el(targetId);
+      if (!drawer) return;
+      const willOpen = drawer.hidden;
+      drawer.hidden = !willOpen;
+      btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    });
+  }
 
   // Permission buttons
   el('permAxBtn').addEventListener('click', async () => {

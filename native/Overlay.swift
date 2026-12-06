@@ -98,10 +98,10 @@ final class WhaleView:NSView {
     func triggerClickFeedback() {
         guard !reducedMotion, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {return}
         let press=CAKeyframeAnimation(keyPath:"transform.scale")
-        press.values=[1.0,0.88,1.03,1.0]
-        press.keyTimes=[0.0,0.35,0.75,1.0]
-        press.duration=0.14
-        press.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1.0,0.36,1.0)
+        press.values=[1.0,0.90,1.025,1.0]
+        press.keyTimes=[0.0,0.34,0.74,1.0]
+        press.duration=0.145
+        press.timingFunction=CAMediaTimingFunction(controlPoints:0.25,0.85,0.25,1.0)
         if #available(macOS 12.0, *) {
             press.preferredFrameRateRange=CAFrameRateRange(minimum:80,maximum:120,preferred:120)
         }
@@ -109,13 +109,13 @@ final class WhaleView:NSView {
         bitmap.add(press,forKey:"clickPress")
 
         let ringScale=CABasicAnimation(keyPath:"transform.scale")
-        ringScale.fromValue=0.35;ringScale.toValue=1.95
+        ringScale.fromValue=0.35;ringScale.toValue=2.05
         let ringFade=CABasicAnimation(keyPath:"opacity")
-        ringFade.fromValue=0.90;ringFade.toValue=0.0
+        ringFade.fromValue=0.92;ringFade.toValue=0.0
         let ringGroup=CAAnimationGroup()
         ringGroup.animations=[ringScale,ringFade]
-        ringGroup.duration=0.30
-        ringGroup.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1.0,0.36,1.0)
+        ringGroup.duration=0.32
+        ringGroup.timingFunction=CAMediaTimingFunction(controlPoints:0.22,0.92,0.32,1.0)
         if #available(macOS 12.0, *) {
             ringGroup.preferredFrameRateRange=CAFrameRateRange(minimum:80,maximum:120,preferred:120)
         }
@@ -138,7 +138,11 @@ final class WhaleView:NSView {
         let offsetX=CGFloat(0.08)-artwork.hotspotX
         let offsetY=CGFloat(0.08)-artwork.hotspotY
         bitmap.contentsScale=layer.contentsScale
-        bitmap.frame=bounds.offsetBy(dx:offsetX*bounds.width,dy:-offsetY*bounds.height)
+        // Anchor bitmap around the exact cursor hotspot tip (0.08, 0.92) so
+        // click press squish never wobbles the arrow tip off the target button.
+        bitmap.anchorPoint=CGPoint(x:0.08,y:0.92)
+        bitmap.bounds=CGRect(origin:.zero,size:bounds.size)
+        bitmap.position=CGPoint(x:bounds.width*0.08+offsetX*bounds.width,y:bounds.height*0.92-offsetY*bounds.height)
         clickRing.contentsScale=layer.contentsScale
         let ringSize=max(16,min(30,bounds.width*0.42))
         clickRing.bounds=CGRect(x:0,y:0,width:ringSize,height:ringSize)
@@ -990,7 +994,7 @@ final class WhaleOverlay {
     private func startGlide(from pose:CursorPose,to end:CGPoint,endExtent:Double) {
         let d=hypot(end.x-pose.point.x,end.y-pose.point.y)
         guard d>=2 || abs(pose.extent-endExtent)>=1 else{return}
-        pendingGlide=Glide(start:pose.point,end:end,began:0,duration:min(0.30,max(0.15,0.125+Double(d)*0.00032)),
+        pendingGlide=Glide(start:pose.point,end:end,began:0,duration:min(0.36,max(0.20,0.165+Double(d)*0.00038)),
                            startExtent:pose.extent,endExtent:endExtent)
     }
     private func canvasCandidate(inside frame:CGRect,screen:CGRect,containing sprite:CGRect)->CGRect? {
@@ -1122,18 +1126,44 @@ final class WhaleOverlay {
         let deltaY=sourceAnchor.y-destAnchor.y
         let source=CGPoint(x:destination.x+sourceAnchor.x-destAnchor.x,y:destination.y+(flipped ? deltaY : -deltaY))
         let began=CACurrentMediaTime()
-        let move=CABasicAnimation(keyPath:"position")
-        move.fromValue=NSValue(point:source);move.toValue=NSValue(point:destination)
-        move.duration=proposed.duration;move.timingFunction=CAMediaTimingFunction(name:.linear)
+        let dist=hypot(destination.x-source.x,destination.y-source.y)
+        let moveAnim:CAAnimation
+        if dist >= 24 {
+            let nx = -(destination.y - source.y) / dist
+            let ny = (destination.x - source.x) / dist
+            let bend = min(10.0, dist * 0.065) * (destination.x >= source.x ? 1.0 : -1.0)
+            let rawCtrl = CGPoint(x: (source.x + destination.x) * 0.5 + nx * bend, y: (source.y + destination.y) * 0.5 + ny * bend)
+            let minX = min(source.x, destination.x), maxX = max(source.x, destination.x)
+            let minY = min(source.y, destination.y), maxY = max(source.y, destination.y)
+            let pad: CGFloat = 6
+            let ctrl = CGPoint(
+                x: max(minX - pad, min(maxX + pad, rawCtrl.x)),
+                y: max(minY - pad, min(maxY + pad, rawCtrl.y))
+            )
+            let path = CGMutablePath()
+            path.move(to: source)
+            path.addQuadCurve(to: destination, control: ctrl)
+            let kf = CAKeyframeAnimation(keyPath: "position")
+            kf.path = path
+            kf.calculationMode = .paced
+            kf.duration = proposed.duration
+            kf.timingFunction = CAMediaTimingFunction(name: .linear)
+            moveAnim = kf
+        } else {
+            let basic = CABasicAnimation(keyPath: "position")
+            basic.fromValue = NSValue(point: source); basic.toValue = NSValue(point: destination)
+            basic.duration = proposed.duration; basic.timingFunction = CAMediaTimingFunction(name: .linear)
+            moveAnim = basic
+        }
         let scale=CABasicAnimation(keyPath:"transform.scale")
         scale.fromValue=proposed.startExtent/proposed.endExtent;scale.toValue=1.0
         scale.duration=proposed.duration;scale.timingFunction=CAMediaTimingFunction(name:.linear)
         let group=CAAnimationGroup()
-        group.animations=[move,scale];group.duration=proposed.duration
-        group.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1.0,0.36,1.0)
+        group.animations=[moveAnim,scale];group.duration=proposed.duration
+        group.timingFunction=CAMediaTimingFunction(controlPoints:0.25,0.85,0.25,1.0)
         if #available(macOS 12.0, *) {
             let hiFps=CAFrameRateRange(minimum:80,maximum:120,preferred:120)
-            move.preferredFrameRateRange=hiFps
+            moveAnim.preferredFrameRateRange=hiFps
             scale.preferredFrameRateRange=hiFps
             group.preferredFrameRateRange=hiFps
         }
@@ -1376,7 +1406,7 @@ final class WhaleOverlay {
                 stopGlide();lastPresentedPoint=point;lastPresentedExtent=extent
                 if whale.phase=="click" {whale.triggerClickFeedback()}
                 CATransaction.flush()
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.008){[weak self] in
+                DispatchQueue.main.asyncAfter(deadline:.now()+(whale.phase=="click" ? 0.028 : 0.008)){[weak self] in
                     guard let self,!ticket.isCancelled else{return}
                     guard self.lifecycle.acceptsCompletion(actionID),self.target?.stillAllowed()==true,
                           self.panel.isVisible,self.panel.alphaValue>0,

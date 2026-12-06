@@ -508,6 +508,89 @@ html, body {
 .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .divider { height: 1px; background: var(--border-2); margin: 2px 0; }
 
+/* Info (i) buttons & expandable explanation drawers */
+.ctrl-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.info-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: 700 10.5px/1 var(--font);
+  font-style: italic;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+  flex-shrink: 0;
+}
+.info-btn:hover,
+.info-btn[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.info-btn:active { transform: scale(0.92); }
+.mini-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--bg-2);
+  color: var(--text-2);
+  border: 1px solid var(--border-2);
+}
+.mini-tag.ok {
+  background: rgba(22, 163, 74, 0.14);
+  color: var(--ok);
+  border-color: rgba(22, 163, 74, 0.35);
+}
+.mini-tag.warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: var(--warn);
+  border-color: rgba(217, 119, 6, 0.35);
+}
+.info-drawer {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border-1);
+  border-left: 3px solid var(--accent);
+  font-size: 11.5px;
+  line-height: 1.62;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.info-drawer[hidden] { display: none; }
+.info-drawer strong { color: var(--text-1); font-weight: 600; }
+.info-drawer code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.info-diag {
+  margin-top: 2px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border-2);
+  font-size: 11px;
+  color: var(--text-1);
+}
+
 details.advanced summary {
   cursor: pointer;
   font-size: 12px;

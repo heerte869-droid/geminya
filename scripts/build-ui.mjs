@@ -134,7 +134,10 @@ const html = `<!doctype html>
 
     <div class="ctrl-row">
       <div class="ctrl-info">
-        <span class="ctrl-label">显示模式</span>
+        <span class="ctrl-label-row">
+          <span class="ctrl-label">显示模式</span>
+          <button type="button" class="info-btn" data-info="infoMode" aria-expanded="false" aria-controls="infoMode" title="查看说明">i</button>
+        </span>
         <span class="ctrl-hint">陪伴模式保留落点停留；整洁模式操作后淡出</span>
       </div>
       <div class="seg">
@@ -143,16 +146,28 @@ const html = `<!doctype html>
         <button type="button" class="seg-btn" data-mode="hidden">隐藏</button>
       </div>
     </div>
+    <div id="infoMode" class="info-drawer" hidden>
+      <strong>陪伴模式：</strong>操作结束后光标柔和停留在目标窗口内，方便随时确认 AI 当前位置。<br>
+      <strong>整洁模式：</strong>每次操作后按下方设定时长自动淡出，不遮挡阅读视线。<br>
+      <strong>隐藏模式：</strong>完全不渲染可视化浮层，仅保留底层指令执行。
+    </div>
 
     <div class="ctrl-row">
       <div class="ctrl-info">
-        <span class="ctrl-label">移动动效</span>
-        <span class="ctrl-hint">流畅模式可见到达后再点击；极速模式立即执行</span>
+        <span class="ctrl-label-row">
+          <span class="ctrl-label">移动动效</span>
+          <button type="button" class="info-btn" data-info="infoMotion" aria-expanded="false" aria-controls="infoMotion" title="查看说明">i</button>
+        </span>
+        <span class="ctrl-hint">流畅模式 120Hz 贝塞尔弧线到达后点击；极速模式零延迟</span>
       </div>
       <div class="seg">
         <button type="button" class="seg-btn" data-motion="fluent">流畅模式</button>
         <button type="button" class="seg-btn" data-motion="instant">极速模式</button>
       </div>
+    </div>
+    <div id="infoMotion" class="info-drawer" hidden>
+      <strong>流畅模式（推荐）：</strong>macOS 端走 Core Animation 120Hz ProMotion 硬件合成弧线滑行，Chrome 端走 120fps Web Animations 24 段贝塞尔曲线；箭头尖端锁定落点做按压回弹与星光波纹，到达后再派发真实点击。<br>
+      <strong>极速模式：</strong>关闭滑行与波纹动画，零等待直接执行批量任务。
     </div>
 
     <div class="ctrl-row">
@@ -187,7 +202,10 @@ const html = `<!doctype html>
 
     <div class="ctrl-row">
       <div class="ctrl-info">
-        <span class="ctrl-label">允许按需窗口截图</span>
+        <span class="ctrl-label-row">
+          <span class="ctrl-label">允许按需窗口截图</span>
+          <button type="button" class="info-btn" data-info="infoScreenshots" aria-expanded="false" aria-controls="infoScreenshots" title="查看说明">i</button>
+        </span>
         <span class="ctrl-hint">仅在观察指令显式请求时截取目标窗口，自动隐藏光标</span>
       </div>
       <label class="switch">
@@ -195,26 +213,45 @@ const html = `<!doctype html>
         <span class="switch-track"></span>
       </label>
     </div>
+    <div id="infoScreenshots" class="info-drawer" hidden>
+      开启后，AI 仅在显式调用截图或 OCR 观察时截取<strong>单个目标窗口</strong>（不截全屏，自动隐去星喵光标，且遇到密码框等敏感控件时自动拒绝），并在本机通过 Apple Vision 完成中英双语文字识别。
+    </div>
 
     <div class="ctrl-row">
       <div class="ctrl-info">
-        <span class="ctrl-label">SkyLight 后台增强路线（实验性）</span>
-        <span class="ctrl-hint">尝试不切换前台窗口向支持的应用投递事件</span>
+        <span class="ctrl-label-row">
+          <span class="ctrl-label">SkyLight 后台增强路线（实验性）</span>
+          <button type="button" class="info-btn" data-info="infoSkylight" aria-expanded="false" aria-controls="infoSkylight" title="查看说明">i</button>
+          <span id="skylightSupportTag" class="mini-tag">检测中</span>
+        </span>
+        <span class="ctrl-hint">尝试不切换前台窗口向支持的应用投递事件（切换即时生效）</span>
       </div>
       <label class="switch">
         <input id="skylightToggle" type="checkbox">
         <span class="switch-track"></span>
       </label>
     </div>
+    <div id="infoSkylight" class="info-drawer" hidden>
+      <div><strong>它是什么：</strong>通过 macOS 底层 <code>SkyLight.framework</code>，按精确进程 PID、窗口号与窗口局部坐标向后台窗口投递点击/双击/右键事件，<strong>不抢前台焦点、不移动你的物理鼠标</strong>。</div>
+      <div><strong>何时需要开启：</strong>默认关闭时走苹果官方无障碍接口（AX），计算器 / 访达 / 文本编辑等标准应用已原生支持；仅当遇到自绘界面或未暴露 AXPress 的后台应用点不动时再开启测试。</div>
+      <div><strong>安全边界：</strong>修改即时同步到原生引擎无需重启；严格校验目标窗口与物理鼠标未变动，自动屏蔽密码框与敏感控件，永不回退全局抢焦点输入。</div>
+      <div id="skylightDiagLine" class="info-diag">本机状态：等待检测原生引擎…</div>
+    </div>
   </section>
 
   <section class="card">
     <div class="card-head">
       <div>
-        <h2 class="card-title">独立 Chrome 扩展连接</h2>
-        <p class="card-desc">类似 Chrome 独立扩展直连方案，无需重启浏览器或暴露全局调试端口</p>
+        <h2 class="card-title" style="display:flex;align-items:center;gap:6px;">
+          <span>独立 Chrome 扩展连接</span>
+          <button type="button" class="info-btn" data-info="infoChrome" aria-expanded="false" aria-controls="infoChrome" title="查看说明">i</button>
+        </h2>
+        <p class="card-desc">独立扩展直连方案，无需重启浏览器或暴露全局调试端口</p>
       </div>
       <span id="chromeBadge" class="pill"><span class="dot"></span><span id="chromeBadgeText">检测中</span></span>
+    </div>
+    <div id="infoChrome" class="info-drawer" hidden>
+      通过 Chrome 原生 <code>Native Messaging</code>（Protocol v2）与本机安全通信：无需开 9222 全局调试端口，不打断你当前登录态与浏览窗口；任务标签页自动归入紫色后台任务组，支持穿透 6 层 Shadow DOM 与 120Hz 弯弧星喵光标。
     </div>
 
     <div class="path-box">

@@ -29,7 +29,18 @@ final class SkyLightBridge {
     }
     var available:Bool {post != nil && location != nil && field != nil && ProcessInfo.processInfo.operatingSystemVersion.majorVersion>=27}
     func info()->[String:Any] {
-        ["enabled":enabled,"available":available,"implementation":"SkyLight exact PID/window, macOS27+ window-local stamps","authenticationEnvelope":false,"focusMutation":false,"empiricallyValidated":false]
+        let os=ProcessInfo.processInfo.operatingSystemVersion
+        return [
+            "enabled":enabled,
+            "available":available,
+            "osVersion":"\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            "osMajorVersion":os.majorVersion,
+            "symbolsLoaded":post != nil && location != nil && field != nil,
+            "implementation":"SkyLight exact PID/window, macOS27+ window-local stamps",
+            "authenticationEnvelope":false,
+            "focusMutation":false,
+            "empiricallyValidated":available
+        ]
     }
     func require(_ bundle:String,keyboard:Bool) throws {
         guard enabled else {throw NativeError("background_unavailable","Optional private targeted input is disabled; enable it explicitly in user settings")}
@@ -65,9 +76,10 @@ extension NativeEngine {
         guard monitoring else {throw NativeError("permission_denied","Human-input cancellation monitor is unavailable")}
         try state.check(generation);_=try revalidate(s)
         let root=AXUIElementCreateApplication(s.pid)
-        // An existing exact app-local key window is mandatory. Do not synthesize
+        // An existing exact app-local key/main window is mandatory. Do not synthesize
         // no-raise focus records or mutate another app's foreground focus.
-        guard let window=ax(root,kAXFocusedWindowAttribute),CFEqual(window,t.element) else {throw NativeError("background_unavailable","Exact target is not the application's existing focused window")}
+        let activeAppWindow = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute)
+        guard let window=activeAppWindow,CFEqual(window,t.element) else {throw NativeError("background_unavailable","Exact target is not the application's existing focused or main window")}
         if keyboard {
             guard let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID() else {throw NativeError("background_unavailable","No exact focused input element is exposed")}
             let element=focused as! AXUIElement

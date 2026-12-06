@@ -72,12 +72,14 @@
     const cy = (sy + ey) / 2 + ny * bend;
     const maxTilt = dist >= 40 ? Math.max(-5, Math.min(5, dx * 0.012)) : 0;
 
-    const steps = 12;
+    const steps = 24;
     const frames = [];
     for (let i = 0; i <= steps; i++) {
       const u = i / steps;
-      // Smooth ease-out curve baked into keyframes so linear WAAPI pacing stays silky along the arc
-      const t = 1 - Math.pow(1 - u, 3);
+      // Silky blended ease-in-out + smooth settle so acceleration & landing never jerk
+      const quadIO = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      const cubicOut = 1 - Math.pow(1 - u, 3);
+      const t = 0.62 * quadIO + 0.38 * cubicOut;
       const mt = 1 - t;
       const x = mt * mt * sx + 2 * mt * t * cx + t * t * ex;
       const y = mt * mt * sy + 2 * mt * t * cy + t * t * ey;
@@ -271,10 +273,13 @@
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     css(host, { width: size + 'px', height: size + 'px' });
+    const hxPct = (state.hotspotX ?? 0.08) * 100 + '%';
+    const hyPct = (state.hotspotY ?? 0.08) * 100 + '%';
+    css(canvas, { 'transform-origin': `${hxPct} ${hyPct}` });
     if (ripple) {
       css(ripple, {
-        left: (state.hotspotX ?? 0.08) * 100 + '%',
-        top: (state.hotspotY ?? 0.08) * 100 + '%',
+        left: hxPct,
+        top: hyPct,
       });
     }
   }
@@ -340,8 +345,8 @@
       const dist = Math.hypot(x - startPos.x, y - startPos.y);
       if (dist >= 3) {
         const duration = park
-          ? Math.min(280, Math.max(150, 115 + dist * 0.24))
-          : Math.min(310, Math.max(155, 118 + dist * 0.26));
+          ? Math.min(310, Math.max(185, 145 + dist * 0.25))
+          : Math.min(350, Math.max(195, 152 + dist * 0.28));
         const { frames, cx, cy } = buildCurveKeyframes(startPos.x, startPos.y, x, y);
         const anim = host.animate(frames, {
           duration,
@@ -353,6 +358,9 @@
         gliding = true;
         anim.onfinish = () => {
           if (activeAnim === anim) {
+            try {
+              if (typeof anim.commitStyles === 'function') anim.commitStyles();
+            } catch {}
             css(host, { transform: `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0)` });
             try {
               anim.cancel();
