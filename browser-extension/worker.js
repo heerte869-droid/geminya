@@ -37,6 +37,7 @@ let launcher = null;
 let launcherReady = false;
 let launcherRetry = null;
 let taskMembers = [];
+let closingTabId = null;
 
 function isHttpUrl(value) {
   try {
@@ -349,6 +350,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   removeTaskMember(tabId);
+  if (tabId === closingTabId) return;
   if (target && target.id === tabId) disconnect(true);
 });
 
@@ -471,7 +473,7 @@ async function selectTrackedTaskTab(id, { focus = true, valid = () => {} } = {})
   return { tabId: String(settled.id), url, title: settled.title || '', requiresObservation: true };
 }
 
-async function closeTrackedTab(id) {
+async function closeTrackedTab(id, { deferDisconnect = false } = {}) {
   const numId = id != null ? Number(id) : target?.id;
   if (!Number.isInteger(numId)) throw new Error('未找到指定的任务标签');
   const tab = await chrome.tabs.get(numId).catch(() => null);
@@ -479,9 +481,18 @@ async function closeTrackedTab(id) {
   if (!tab) {
     return { closed: true, alreadyClosed: true, tabId: String(numId) };
   }
+  const wasTarget = target?.id === numId;
+  if (wasTarget && deferDisconnect) closingTabId = numId;
   await chrome.tabs.remove(numId);
-  if (target?.id === numId) {
-    disconnect(true);
+  if (wasTarget) {
+    if (deferDisconnect) {
+      setTimeout(() => {
+        if (closingTabId === numId) closingTabId = null;
+        if (target?.id === numId) disconnect(true);
+      }, 80);
+    } else {
+      disconnect(true);
+    }
   } else if (target) {
     await saveShare(target);
   }
@@ -574,7 +585,7 @@ async function execute(m, port) {
     return selectTrackedTaskTab(m.args.targetTabId, { focus: m.args.focus !== false, valid });
   }
   if (m.op === 'closeTaskTab') {
-    return closeTrackedTab(m.args.targetTabId);
+    return closeTrackedTab(m.args.targetTabId, { deferDisconnect: true });
   }
   if (m.op === 'screenshot') {
     return captureScreenshot(owner, Number(meta.tabId), { activate: m.args.activate === true });

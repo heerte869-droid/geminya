@@ -133,6 +133,22 @@ export async function operate(input) {
           .join(' ')
       );
       const associated = words(Array.from(n.labels ?? [], labelText).join(' '));
+      let slotted = '';
+      try {
+        const slots = n.querySelectorAll ? [...n.querySelectorAll('slot')] : [];
+        if (slots.length) {
+          slotted = words(
+            slots
+              .flatMap((s) => (typeof s.assignedNodes === 'function' ? s.assignedNodes({ flatten: true }) : []))
+              .map((node) => node.textContent || '')
+              .join(' ')
+          );
+        }
+        if (!slotted && rootNode instanceof ShadowRoot && rootNode.host) {
+          const host = rootNode.host;
+          slotted = words(host.getAttribute?.('aria-label') || host.innerText || host.textContent || '');
+        }
+      } catch {}
       return words(
         referenced ||
           n.getAttribute('aria-label') ||
@@ -141,6 +157,7 @@ export async function operate(input) {
           n.getAttribute('placeholder') ||
           (n.matches?.('input[type=button],input[type=submit],input[type=reset]') ? n.value : '') ||
           n.innerText ||
+          slotted ||
           n.textContent ||
           n.querySelector?.('img')?.alt ||
           n.tagName
@@ -390,6 +407,36 @@ export async function operate(input) {
         });
       }
 
+      const collectDeepText = (root, maxLen = 4000) => {
+        const direct = (document.body?.innerText ?? '').trim();
+        if (direct.length >= 200) return direct.slice(0, maxLen);
+        const chunks = [];
+        let len = 0;
+        const walkText = (node, depth = 0) => {
+          if (!node || depth > 8 || len >= maxLen) return;
+          if (node.nodeType === 3) {
+            const t = words(node.nodeValue);
+            if (t) {
+              chunks.push(t);
+              len += t.length + 1;
+            }
+            return;
+          }
+          if (node.nodeType !== 1 && node.nodeType !== 11) return;
+          const tag = (node.tagName || '').toLowerCase();
+          if (['script', 'style', 'noscript', 'svg'].includes(tag)) return;
+          if (node.nodeType === 1 && (node.hidden || node.getAttribute?.('aria-hidden') === 'true')) return;
+          if (node.shadowRoot) walkText(node.shadowRoot, depth + 1);
+          for (const child of node.childNodes || []) {
+            if (len >= maxLen) break;
+            walkText(child, depth + 1);
+          }
+        };
+        walkText(root, 0);
+        const joined = chunks.join('\n').slice(0, maxLen);
+        return joined.length > direct.length ? joined : direct;
+      };
+
       const snapshotId = crypto.randomUUID();
       const observedAt = Date.now();
       globalThis[stateKey] = { nodes, url: location.href, snapshotId, observedAt };
@@ -410,7 +457,7 @@ export async function operate(input) {
         tree,
         truncated,
         videos,
-        text: (document.body?.innerText ?? '').slice(0, 4000),
+        text: collectDeepText(document.body, 4000),
       };
     }
 

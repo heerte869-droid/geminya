@@ -76,7 +76,7 @@ async function startFixtureServer() {
     constructor() {
       super();
       const sr = this.attachShadow({ mode: 'open' });
-      sr.innerHTML = '<button id="innerBtn" type="button" style="padding:10px 16px;background:#6d4aff;color:#fff;border:0;border-radius:8px;">连接 H100 运行时</button>';
+      sr.innerHTML = '<button id="innerBtn" type="button" style="padding:10px 16px;background:#6d4aff;color:#fff;border:0;border-radius:8px;"><slot></slot></button>';
       sr.getElementById('innerBtn').addEventListener('pointerdown', () => {
         window.__pointerDownSeen = true;
       });
@@ -94,7 +94,7 @@ async function startFixtureServer() {
       sr.innerHTML = \`
         <div style="display:flex;gap:12px;align-items:center;">
           <input id="shadowInput" type="text" placeholder="输入实验名称" style="padding:8px 12px;border:1px solid #aaa;border-radius:8px;" />
-          <md-filled-button></md-filled-button>
+          <md-filled-button>连接 H100 运行时</md-filled-button>
         </div>\`;
       sr.getElementById('shadowInput').addEventListener('input', (e) => {
         window.__shadowInputValue = e.target.value;
@@ -282,7 +282,7 @@ test(
 
 test(
   'Real Live Internet Websites: GitHub repo + httpbin form submission + cursor animation',
-  { skip: !hasChrome || process.env.CI === 'true' },
+  { skip: !hasChrome || process.env.GEMINYA_LIVE_WEB !== '1' },
   async () => {
     const browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
     try {
