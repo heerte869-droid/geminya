@@ -50,9 +50,9 @@ extension NativeEngine {
         // Wait on the serial operation worker, not the AppKit/render thread.
         // A blocked render is never allowed to slide into place after input:
         // cancel any queued presentation and hide an already-started one.
-        let deadline=DispatchTime.now() + .milliseconds(420)
+        let deadline=DispatchTime.now() + .milliseconds(540)
         do {
-            while !ticket.wait(until:min(deadline,DispatchTime.now() + .milliseconds(12))) {
+            while !ticket.wait(until:min(deadline,DispatchTime.now() + .milliseconds(6))) {
                 try state.check(generation)
                 if DispatchTime.now()>=deadline {
                     if ticket.cancel(){DispatchQueue.main.sync{self.overlay?.cancelArrival(actionID:actionID)}}
@@ -197,11 +197,13 @@ extension NativeEngine {
             let destination=CGPoint(x:s.frame.minX+x,y:s.frame.minY+y)
             let group=Int64.random(in:1...Int64.max)
             try targetedPointer(.down,point:at,button:"left",count:1,group:group,snapshot:s,target:t,generation:generation)
-            for step in 1...20 {
-                let f=Double(step)/20;let point=CGPoint(x:at.x+(destination.x-at.x)*f,y:at.y+(destination.y-at.y)*f)
+            for step in 1...40 {
+                let raw=Double(step)/40
+                let f=raw*raw*(3-2*raw)
+                let point=CGPoint(x:at.x+(destination.x-at.x)*f,y:at.y+(destination.y-at.y)*f)
                 try presentCursor(point:point,phase:"moving",actionID:cursorActionID,snapshot:s,generation:generation,animated:false)
                 try targetedPointer(.drag,point:point,button:"left",count:1,group:group,snapshot:s,target:t,generation:generation)
-                Thread.sleep(forTimeInterval:0.012)
+                Thread.sleep(forTimeInterval:0.008)
             }
             try targetedPointer(.up,point:destination,button:"left",count:1,group:group,snapshot:s,target:t,generation:generation);route="targeted-drag"
         default: throw NativeError("unsupported","Unsupported native action")

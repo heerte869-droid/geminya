@@ -1,4 +1,5 @@
 // Installed in the selected document's isolated world. Draws only the inert Starlight AI cursor.
+// Uses GPU-composited Web Animations API (120Hz ProMotion) with zero main-thread layout polling during glide.
 (() => {
   const NAME = '__agyStarlightCursor';
   if (globalThis[NAME]) return globalThis[NAME].info();
@@ -16,7 +17,6 @@
   let raf = 0;
   let tick = 0;
   let hideTimer = 0;
-  let rippleTimer = 0;
   let remaining = 0;
   let visibleSince = null;
   let actionUntil = 0;
@@ -25,6 +25,9 @@
   let actionPoint = null;
   let arrivalSerial = 0;
   let captureHidden = false;
+  let activeAnim = null;
+  let activeCurve = null;
+  let gliding = false;
 
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
   const css = (el, props) => {
@@ -32,7 +35,63 @@
   };
   const visible = () => state?.active && !document.hidden && !captureHidden;
 
+  function cancelAnim() {
+    if (activeAnim) {
+      try {
+        activeAnim.cancel();
+      } catch {}
+      activeAnim = null;
+    }
+    activeCurve = null;
+    gliding = false;
+  }
+
+  function currentLogicalPos() {
+    if (activeAnim && activeCurve && typeof activeAnim.currentTime === 'number') {
+      const dur = activeCurve.duration || 1;
+      const u = Math.max(0, Math.min(1, activeAnim.currentTime / dur));
+      // Approximate cubic-bezier(0.22, 1, 0.36, 1) ease-out for mid-flight retargeting without DOM layout read
+      const t = 1 - Math.pow(1 - u, 3);
+      const mt = 1 - t;
+      const x = mt * mt * activeCurve.sx + 2 * mt * t * activeCurve.cx + t * t * activeCurve.ex;
+      const y = mt * mt * activeCurve.sy + 2 * mt * t * activeCurve.cy + t * t * activeCurve.ey;
+      return { x, y };
+    }
+    return position ? { x: position.x, y: position.y } : null;
+  }
+
+  function buildCurveKeyframes(sx, sy, ex, ey) {
+    const dx = ex - sx;
+    const dy = ey - sy;
+    const dist = Math.hypot(dx, dy);
+    // Subtle human-like quadratic Bezier arc (max 16px perpendicular bend, zero overshoot)
+    const bend = dist >= 28 ? Math.min(16, dist * 0.085) * (dx >= 0 ? -1 : 1) : 0;
+    const nx = dist > 0 ? -dy / dist : 0;
+    const ny = dist > 0 ? dx / dist : 0;
+    const cx = (sx + ex) / 2 + nx * bend;
+    const cy = (sy + ey) / 2 + ny * bend;
+    const maxTilt = dist >= 40 ? Math.max(-5, Math.min(5, dx * 0.012)) : 0;
+
+    const steps = 12;
+    const frames = [];
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps;
+      // Smooth ease-out curve baked into keyframes so linear WAAPI pacing stays silky along the arc
+      const t = 1 - Math.pow(1 - u, 3);
+      const mt = 1 - t;
+      const x = mt * mt * sx + 2 * mt * t * cx + t * t * ex;
+      const y = mt * mt * sy + 2 * mt * t * cy + t * t * ey;
+      const tilt = Math.sin(u * Math.PI) * maxTilt;
+      frames.push({
+        transform: `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0) rotate(${tilt.toFixed(2)}deg)`,
+        offset: u,
+      });
+    }
+    return { frames, cx, cy, dist };
+  }
+
   function unmount() {
+    cancelAnim();
     position = null;
     arrivalSerial++;
     if (host?.matches(':popover-open')) {
@@ -52,14 +111,13 @@
     tick = 0;
     clearTimeout(hideTimer);
     hideTimer = 0;
-    clearTimeout(rippleTimer);
-    rippleTimer = 0;
     cancelAnimationFrame(raf);
     raf = 0;
   }
 
   function clear() {
     stopTimers();
+    cancelAnim();
     resize?.disconnect();
     resize = null;
     anchor = null;
@@ -128,6 +186,8 @@
     css(host, {
       all: 'initial',
       position: 'fixed',
+      left: '0px',
+      top: '0px',
       'pointer-events': 'none',
       'z-index': '2147483647',
       margin: '0',
@@ -136,9 +196,11 @@
       background: 'transparent',
       overflow: 'visible',
       inset: 'auto',
-      transform: 'none',
+      transform: 'translate3d(-999px,-999px,0)',
+      'transform-origin': '8% 8%',
       opacity: '1',
       'will-change': 'transform',
+      contain: 'layout style',
     });
     if (typeof host.showPopover === 'function') host.setAttribute('popover', 'manual');
 
@@ -154,10 +216,11 @@
       'margin-top': '-14px',
       'border-radius': '999px',
       border: '2.5px solid #7c5cff',
-      'box-shadow': '0 0 14px rgba(124,92,255,0.75), inset 0 0 6px rgba(255,209,102,0.55)',
+      'box-shadow': '0 0 14px rgba(124,92,255,0.78), inset 0 0 6px rgba(255,209,102,0.55)',
       opacity: '0',
       transform: 'scale(0.3)',
       'pointer-events': 'none',
+      'will-change': 'transform, opacity',
     });
 
     canvas = document.createElement('canvas');
@@ -169,6 +232,8 @@
       width: '100%',
       height: '100%',
       'pointer-events': 'none',
+      'transform-origin': '8% 8%',
+      'will-change': 'transform',
       filter: 'drop-shadow(0 2px 6px rgba(27,20,69,0.28))',
     });
 
@@ -215,23 +280,36 @@
   }
 
   function triggerRipple() {
-    if (!ripple || !visible() || state?.reducedMotion || reduce.matches) return;
-    clearTimeout(rippleTimer);
-    css(ripple, { transition: 'none', opacity: '0.92', transform: 'scale(0.35)' });
-    void ripple.offsetWidth;
-    css(ripple, {
-      transition: 'transform 340ms cubic-bezier(.22,1,.36,1), opacity 340ms ease-out',
-      opacity: '0',
-      transform: 'scale(1.85)',
-    });
-    rippleTimer = setTimeout(() => {
-      if (ripple) css(ripple, { transition: 'none', opacity: '0' });
-    }, 360);
+    if (!visible() || state?.reducedMotion || reduce.matches) return;
+    if (ripple && typeof ripple.animate === 'function') {
+      try {
+        ripple.animate(
+          [
+            { transform: 'scale(0.32)', opacity: 0.92 },
+            { transform: 'scale(1.9)', opacity: 0 },
+          ],
+          { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+        );
+      } catch {}
+    }
+    if (canvas && typeof canvas.animate === 'function') {
+      try {
+        canvas.animate(
+          [
+            { transform: 'scale(1)' },
+            { transform: 'scale(0.87)', offset: 0.35 },
+            { transform: 'scale(1.04)', offset: 0.75 },
+            { transform: 'scale(1)' },
+          ],
+          { duration: 145, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+        );
+      } catch {}
+    }
   }
 
   function conceal() {
+    cancelAnim();
     if (!host) return;
-    css(host, { transition: 'none' });
     position = null;
     if (host.matches(':popover-open')) {
       try {
@@ -241,11 +319,103 @@
     css(host, { display: 'none' });
   }
 
+  function moveHostTo(x, y, park, animateMove) {
+    const startPos = currentLogicalPos();
+    cancelAnim();
+    css(host, { display: 'block', left: '0px', top: '0px' });
+    if (host.hasAttribute('popover') && !host.matches(':popover-open')) {
+      try {
+        host.showPopover();
+      } catch {}
+    }
+
+    const canAnimate =
+      animateMove &&
+      visible() &&
+      !state.reducedMotion &&
+      !reduce.matches &&
+      typeof host.animate === 'function';
+
+    if (canAnimate && startPos) {
+      const dist = Math.hypot(x - startPos.x, y - startPos.y);
+      if (dist >= 3) {
+        const duration = park
+          ? Math.min(280, Math.max(150, 115 + dist * 0.24))
+          : Math.min(310, Math.max(155, 118 + dist * 0.26));
+        const { frames, cx, cy } = buildCurveKeyframes(startPos.x, startPos.y, x, y);
+        const anim = host.animate(frames, {
+          duration,
+          easing: 'linear',
+          fill: 'forwards',
+        });
+        activeAnim = anim;
+        activeCurve = { sx: startPos.x, sy: startPos.y, cx, cy, ex: x, ey: y, duration };
+        gliding = true;
+        anim.onfinish = () => {
+          if (activeAnim === anim) {
+            css(host, { transform: `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0)` });
+            try {
+              anim.cancel();
+            } catch {}
+            activeAnim = null;
+            activeCurve = null;
+            gliding = false;
+          }
+        };
+        anim.oncancel = () => {
+          if (activeAnim === anim) {
+            activeAnim = null;
+            activeCurve = null;
+            gliding = false;
+          }
+        };
+        position = { x, y, park };
+        return anim;
+      }
+    }
+
+    // First appearance or instant mode: place cleanly with gentle entrance pop if animated
+    css(host, { transform: `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0)` });
+    if (canAnimate && !startPos) {
+      try {
+        const enter = host.animate(
+          [
+            { transform: `translate3d(${(x - 18).toFixed(2)}px,${(y - 12).toFixed(2)}px,0) scale(0.86)`, opacity: 0.2 },
+            { transform: `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0) scale(1)`, opacity: 1 },
+          ],
+          { duration: 150, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+        );
+        activeAnim = enter;
+        gliding = true;
+        enter.onfinish = () => {
+          if (activeAnim === enter) {
+            activeAnim = null;
+            gliding = false;
+          }
+        };
+        enter.oncancel = () => {
+          if (activeAnim === enter) {
+            activeAnim = null;
+            gliding = false;
+          }
+        };
+        position = { x, y, park };
+        return enter;
+      } catch {}
+    }
+
+    position = { x, y, park };
+    return null;
+  }
+
   function render(move = false) {
     if (!state || state.url !== location.href || !document.documentElement || captureHidden) {
       conceal();
-      return;
+      return null;
     }
+    // Never interrupt an active compositor glide during passive companion ticks
+    if (!move && gliding) return activeAnim;
+
     let box = rect(anchor);
     let park = false;
     if (state.mode === 'companion' && anchor?.tagName === 'VIDEO' && performance.now() > actionUntil) {
@@ -255,7 +425,7 @@
     const at = action && actionPoint;
     if (at && (at.x < 0 || at.y < 0 || at.x >= innerWidth || at.y >= innerHeight)) {
       conceal();
-      return;
+      return null;
     }
     if (state.mode === 'companion' && !at) {
       const v = player();
@@ -277,10 +447,10 @@
     }
     if (!at && (!box || state.mode === 'clean')) {
       conceal();
-      return;
+      return null;
     }
     mount();
-    if (!canvas) return;
+    if (!canvas) return null;
     const { size } = state;
     const hsX = state.hotspotX ?? state.hotspot ?? 0.08;
     const hsY = state.hotspotY ?? state.hotspot ?? 0.08;
@@ -295,55 +465,24 @@
       x = Math.max(0, Math.min(x, innerWidth - size));
       y = Math.max(0, Math.min(y, innerHeight - size));
     }
-    const next = { x, y, park };
-    if (!position || position.x !== x || position.y !== y) {
-      const before =
-        position &&
-        visible() &&
-        (move || position.park !== park) &&
-        !state.reducedMotion &&
-        !reduce.matches
-          ? getComputedStyle(host).transform
-          : null;
-      const to = `translate3d(${x}px,${y}px,0)`;
-      let duration = 0;
-      if (before && before !== 'none') {
-        const matrix = new DOMMatrixReadOnly(before);
-        const distance = Math.hypot(x - matrix.m41, y - matrix.m42);
-        if (distance >= 4) {
-          duration = park
-            ? Math.min(200, Math.max(100, 90 + distance * 0.2))
-            : Math.min(190, Math.max(85, 70 + distance * 0.18));
-        }
-      }
-      css(host, {
-        left: '0px',
-        top: '0px',
-        transition: duration ? `transform ${duration}ms cubic-bezier(.22,1,.36,1)` : 'none',
-        transform: to,
-        display: 'block',
-      });
+    if (!position || Math.hypot(position.x - x, position.y - y) >= 0.5 || position.park !== park) {
+      return moveHostTo(x, y, park, move || position?.park !== park);
     }
-    position = next;
-    if (host.hasAttribute('popover') && !host.matches(':popover-open')) {
-      try {
-        host.showPopover();
-      } catch {}
-    }
+    return null;
   }
 
   function queue() {
-    if (!raf && visible()) {
+    if (!raf && visible() && !gliding) {
       raf = requestAnimationFrame(() => {
         raf = 0;
-        render();
+        render(false);
       });
     }
   }
 
   function fullscreen() {
     unmount();
-    render();
+    render(false);
   }
 
   function onVisibility() {
@@ -354,9 +493,9 @@
     visibleSince = null;
     stopTimers();
     if (!visible()) {
-      if (host) css(host, { transition: 'none' });
+      cancelAnim();
       position = null;
-      render();
+      render(false);
       return;
     }
     if (state.mode === 'clean' && action) {
@@ -373,7 +512,7 @@
       }, remaining);
     }
     render(action);
-    if (state.mode === 'companion') tick = setInterval(render, 400);
+    if (state.mode === 'companion') tick = setInterval(() => render(false), 500);
   }
 
   async function bind(p) {
@@ -396,7 +535,7 @@
     if (!same) clear();
     state = { ...p };
     delete state.data;
-    if (state.reducedMotion && host) css(host, { transition: 'none' });
+    if (state.reducedMotion) cancelAnim();
     window.addEventListener('resize', queue);
     window.addEventListener('scroll', queue, true);
     document.addEventListener('fullscreenchange', fullscreen);
@@ -408,21 +547,38 @@
   }
 
   function point(el, key, withRipple = false) {
-    if (!state || state.key !== key || state.url !== location.href) return;
+    if (!state || state.key !== key || state.url !== location.href) return null;
     arrivalSerial++;
     const box = rect(el);
     actionPoint = box ? { x: box.left + box.w / 2, y: box.top + box.h / 2 } : null;
     watchAnchor(el);
     action = !!actionPoint;
-    actionUntil = performance.now() + 950;
+    actionUntil = performance.now() + 1100;
     remaining = state.hold;
     visibleSince = null;
-    onVisibility();
+    stopTimers();
+    if (!visible()) {
+      cancelAnim();
+      position = null;
+      render(false);
+      return null;
+    }
+    if (state.mode === 'clean' && action) {
+      visibleSince = performance.now();
+      hideTimer = setTimeout(() => {
+        action = false;
+        visibleSince = null;
+        conceal();
+      }, remaining);
+    }
+    const anim = render(true);
+    if (state.mode === 'companion') tick = setInterval(() => render(false), 500);
     if (withRipple) triggerRipple();
+    return anim;
   }
 
   async function arrive(el, key, withRipple = false) {
-    point(el, key, false);
+    const anim = point(el, key, false);
     if (
       !visible() ||
       state?.reducedMotion ||
@@ -436,73 +592,36 @@
       return false;
     }
     const serial = arrivalSerial;
-    const desired = { ...position };
-    const reached = await new Promise((resolve) => {
-      let frame = 0;
+    const valid = () =>
+      serial === arrivalSerial &&
+      visible() &&
+      state?.key === key &&
+      state.url === location.href &&
+      host?.isConnected &&
+      el.isConnected &&
+      anchor === el;
+
+    if (anim) {
       let timer = 0;
-      let done = false;
-      const valid = () =>
-        serial === arrivalSerial &&
-        visible() &&
-        state?.key === key &&
-        state.url === location.href &&
-        host?.isConnected &&
-        el.isConnected &&
-        anchor === el &&
-        position?.x === desired.x &&
-        position?.y === desired.y;
-      const atTarget = () => {
-        if (!valid()) return false;
-        const r = host.getBoundingClientRect();
-        return Math.hypot(r.left - desired.x, r.top - desired.y) <= 0.75;
-      };
-      const finish = (value) => {
-        if (done) return;
-        done = true;
-        cancelAnimationFrame(frame);
+      try {
+        await Promise.race([
+          anim.finished.catch(() => {}),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 420);
+          }),
+        ]);
+      } finally {
         clearTimeout(timer);
-        if (!value && serial === arrivalSerial && visible() && host?.isConnected && anchor === el) {
-          action = false;
-          actionPoint = null;
-          watchAnchor(null);
-          conceal();
-        }
-        document.removeEventListener('visibilitychange', visibilityChanged);
-        resolve(value);
-      };
-      const visibilityChanged = () => {
-        if (!visible()) finish(false);
-      };
-      const check = () => {
-        if (!valid()) {
-          finish(false);
-          return;
-        }
-        if (atTarget()) {
-          frame = requestAnimationFrame(() => finish(atTarget()));
-        } else {
-          frame = requestAnimationFrame(check);
-        }
-      };
-      document.addEventListener('visibilitychange', visibilityChanged);
-      timer = setTimeout(() => {
-        if (!valid()) {
-          finish(false);
-          return;
-        }
-        cancelAnimationFrame(frame);
-        css(host, { transition: 'none' });
-        if (!atTarget()) {
-          finish(false);
-          return;
-        }
-        frame = requestAnimationFrame(() => finish(atTarget()));
-        timer = setTimeout(() => finish(atTarget()), 45);
-      }, 300);
-      frame = requestAnimationFrame(check);
-    });
-    if (reached && withRipple) triggerRipple();
-    return reached;
+      }
+      if (!valid()) return false;
+      if (activeAnim === anim) {
+        css(host, { transform: `translate3d(${position.x.toFixed(2)}px,${position.y.toFixed(2)}px,0)` });
+        cancelAnim();
+      }
+    }
+    if (!valid()) return false;
+    if (withRipple) triggerRipple();
+    return true;
   }
 
   function setCaptureHidden(hidden) {
@@ -511,7 +630,7 @@
   }
 
   reduce.addEventListener('change', () => {
-    if (host) css(host, { transition: 'none' });
+    cancelAnim();
   });
 
   function setActive(key, active) {
@@ -529,7 +648,7 @@
     setCaptureHidden,
     setActive,
     disarm,
-    info: () => ({ cached: [...bitmaps.keys()] }),
+    info: () => ({ cached: [...bitmaps.keys()], engine: 'waapi-120hz' }),
   };
   globalThis[NAME] = api;
   return api.info();

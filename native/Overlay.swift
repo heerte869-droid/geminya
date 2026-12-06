@@ -70,7 +70,7 @@ final class WhaleView:NSView {
     }}
     var reducedMotion=false {didSet {if oldValue != reducedMotion {synchronizeMotion()}}}
     var presentationVisible=false {didSet {if oldValue != presentationVisible {synchronizeMotion()}}}
-    private let bitmap=CALayer(),waitingRing=CAShapeLayer(),spinner=CAShapeLayer()
+    private let bitmap=CALayer(),waitingRing=CAShapeLayer(),spinner=CAShapeLayer(),clickRing=CAShapeLayer()
     private var loadedArtwork:(variant:CursorVariant,pixels:Int)?
     private var motionObserver:NSObjectProtocol?
     override var isOpaque:Bool {false}
@@ -80,6 +80,13 @@ final class WhaleView:NSView {
         // One bitmap layer: an NSView backing-store resize can retain the
         // old drawing beside the new one. Replacing layer contents cannot.
         bitmap.contentsGravity = .resize;bitmap.magnificationFilter = .linear;bitmap.minificationFilter = .trilinear
+        bitmap.drawsAsynchronously=true
+        clickRing.fillColor=nil
+        clickRing.strokeColor=NSColor(calibratedRed:0.49,green:0.36,blue:0.99,alpha:0.92).cgColor
+        clickRing.lineWidth=2.5
+        clickRing.opacity=0
+        clickRing.drawsAsynchronously=true
+        layer?.addSublayer(clickRing)
         layer?.addSublayer(bitmap)
         waitingRing.fillColor=nil;waitingRing.strokeColor=NSColor(calibratedRed:0.78,green:0.72,blue:1.0,alpha:0.95).cgColor
         layer?.addSublayer(waitingRing)
@@ -87,6 +94,33 @@ final class WhaleView:NSView {
         spinner.lineCap = .round;layer?.addSublayer(spinner)
         motionObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil,queue:.main){[weak self] _ in self?.synchronizeMotion()}
         synchronizeMotion()
+    }
+    func triggerClickFeedback() {
+        guard !reducedMotion, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {return}
+        let press=CAKeyframeAnimation(keyPath:"transform.scale")
+        press.values=[1.0,0.88,1.03,1.0]
+        press.keyTimes=[0.0,0.35,0.75,1.0]
+        press.duration=0.14
+        press.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1.0,0.36,1.0)
+        if #available(macOS 12.0, *) {
+            press.preferredFrameRateRange=CAFrameRateRange(minimum:80,maximum:120,preferred:120)
+        }
+        bitmap.removeAnimation(forKey:"clickPress")
+        bitmap.add(press,forKey:"clickPress")
+
+        let ringScale=CABasicAnimation(keyPath:"transform.scale")
+        ringScale.fromValue=0.35;ringScale.toValue=1.95
+        let ringFade=CABasicAnimation(keyPath:"opacity")
+        ringFade.fromValue=0.90;ringFade.toValue=0.0
+        let ringGroup=CAAnimationGroup()
+        ringGroup.animations=[ringScale,ringFade]
+        ringGroup.duration=0.30
+        ringGroup.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1.0,0.36,1.0)
+        if #available(macOS 12.0, *) {
+            ringGroup.preferredFrameRateRange=CAFrameRateRange(minimum:80,maximum:120,preferred:120)
+        }
+        clickRing.removeAnimation(forKey:"clickRipple")
+        clickRing.add(ringGroup,forKey:"clickRipple")
     }
     required init?(coder:NSCoder) {fatalError("init(coder:) has not been implemented")}
     override func setFrameSize(_ newSize:NSSize) {super.setFrameSize(newSize);synchronizeMotion()}
@@ -105,6 +139,11 @@ final class WhaleView:NSView {
         let offsetY=CGFloat(0.08)-artwork.hotspotY
         bitmap.contentsScale=layer.contentsScale
         bitmap.frame=bounds.offsetBy(dx:offsetX*bounds.width,dy:-offsetY*bounds.height)
+        clickRing.contentsScale=layer.contentsScale
+        let ringSize=max(16,min(30,bounds.width*0.42))
+        clickRing.bounds=CGRect(x:0,y:0,width:ringSize,height:ringSize)
+        clickRing.position=CGPoint(x:bounds.width*0.08,y:bounds.height*0.92)
+        clickRing.path=CGPath(ellipseIn:clickRing.bounds,transform:nil)
         if loadedArtwork?.variant != artwork || loadedArtwork?.pixels != pixels {
             bitmap.contents=CursorArtwork.image(variant:artwork,pixels:pixels)
             loadedArtwork=(artwork,pixels)
@@ -951,7 +990,7 @@ final class WhaleOverlay {
     private func startGlide(from pose:CursorPose,to end:CGPoint,endExtent:Double) {
         let d=hypot(end.x-pose.point.x,end.y-pose.point.y)
         guard d>=2 || abs(pose.extent-endExtent)>=1 else{return}
-        pendingGlide=Glide(start:pose.point,end:end,began:0,duration:min(0.225,max(0.115,0.095+Double(d)*0.00025)),
+        pendingGlide=Glide(start:pose.point,end:end,began:0,duration:min(0.30,max(0.15,0.125+Double(d)*0.00032)),
                            startExtent:pose.extent,endExtent:endExtent)
     }
     private func canvasCandidate(inside frame:CGRect,screen:CGRect,containing sprite:CGRect)->CGRect? {
@@ -978,7 +1017,7 @@ final class WhaleOverlay {
         panel.animationBehavior = .none
         clipView.wantsLayer=true;clipView.layer?.masksToBounds=true
         clipView.addSubview(whale);panel.contentView=clipView;panel.isExcludedFromWindowsMenu=true
-        let tick=Timer(timeInterval:0.08,repeats:true) { [weak self] _ in self?.refresh() }
+        let tick=Timer(timeInterval:0.14,repeats:true) { [weak self] _ in self?.refresh() }
         timer=tick;RunLoop.main.add(tick,forMode:.common)
         let center=NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.activeSpaceDidChangeNotification,NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.screensDidSleepNotification] {
@@ -1066,10 +1105,11 @@ final class WhaleOverlay {
         // once into the verified region, and shrunk to the target on settle.
         CATransaction.begin();CATransaction.setDisableActions(true)
         let desired=NSRect(origin:origin,size:surface.size)
-        if panel.frame != desired {panel.setFrame(desired,display:false,animate:false)}
+        if panel.frame != desired {
+            panel.setFrame(desired,display:false,animate:false)
+            clipView.layoutSubtreeIfNeeded()
+        }
         whale.frame=NSRect(x:endDrawing.minX-surface.minX,y:surface.maxY-endDrawing.maxY,width:endDrawing.width,height:endDrawing.height)
-        clipView.layoutSubtreeIfNeeded()
-        whale.displayIfNeeded()
         layer.transform=CATransform3DIdentity
         let destination=layer.position
         let flipped=layer.superlayer?.isGeometryFlipped ?? false
@@ -1090,7 +1130,13 @@ final class WhaleOverlay {
         scale.duration=proposed.duration;scale.timingFunction=CAMediaTimingFunction(name:.linear)
         let group=CAAnimationGroup()
         group.animations=[move,scale];group.duration=proposed.duration
-        group.timingFunction=CAMediaTimingFunction(controlPoints:1.0/3,0,2.0/3,1)
+        group.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1.0,0.36,1.0)
+        if #available(macOS 12.0, *) {
+            let hiFps=CAFrameRateRange(minimum:80,maximum:120,preferred:120)
+            move.preferredFrameRateRange=hiFps
+            scale.preferredFrameRateRange=hiFps
+            group.preferredFrameRateRange=hiFps
+        }
         // Let Core Animation start at its actual render transaction instead of
         // advancing the animation clock while the window is being prepared.
         group.fillMode = .backwards
@@ -1314,32 +1360,33 @@ final class WhaleOverlay {
     // Only the current action owner may resolve this gate.
     func awaitArrival(actionID:UUID,point:CGPoint,ticket:CursorArrivalTicket) {
         if configuration.reducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {ticket.finish("instant");return}
-        let deadline=CACurrentMediaTime()+0.290
+        let deadline=CACurrentMediaTime()+0.420
         func tick() {
             guard !ticket.isCancelled else {cancelArrival(actionID:actionID);return}
             guard lifecycle.acceptsCompletion(actionID),let target,target.stillAllowed() else {ticket.finish("not-visible");return}
             if !(panel.isVisible&&panel.alphaValue>0) {
                 if lastCheck=="awaiting-window-server",CACurrentMediaTime()<deadline {
-                    DispatchQueue.main.asyncAfter(deadline:.now()+0.016){[weak self] in guard self != nil else {ticket.finish("not-visible");return};tick()}
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.008){[weak self] in guard self != nil else {ticket.finish("not-visible");return};tick()}
                 } else {stopGlide();ticket.finish("not-visible")}
                 return
             }
-            if let actual=presentedPose(),hypot(actual.point.x-point.x,actual.point.y-point.y)<=1.0,
+            if let actual=presentedPose(),hypot(actual.point.x-point.x,actual.point.y-point.y)<=1.2,
                pendingGlide==nil,layerMotion.map({CACurrentMediaTime()>=$0.movement.began+$0.movement.duration && abs(actual.extent-$0.movement.endExtent)<=0.75}) ?? true {
                 let extent=layerMotion?.movement.endExtent ?? actual.extent
                 stopGlide();lastPresentedPoint=point;lastPresentedExtent=extent
+                if whale.phase=="click" {whale.triggerClickFeedback()}
                 CATransaction.flush()
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.018){[weak self] in
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.008){[weak self] in
                     guard let self,!ticket.isCancelled else{return}
                     guard self.lifecycle.acceptsCompletion(actionID),self.target?.stillAllowed()==true,
                           self.panel.isVisible,self.panel.alphaValue>0,
-                          let shown=self.presentedPoint(),hypot(shown.x-point.x,shown.y-point.y)<=1.0 else {ticket.finish("not-visible");return}
+                          let shown=self.presentedPoint(),hypot(shown.x-point.x,shown.y-point.y)<=1.2 else {ticket.finish("not-visible");return}
                     ticket.finish("arrived")
                 }
                 return
             }
             guard CACurrentMediaTime()<deadline else {cancelArrival(actionID:actionID);ticket.finish("timed-out-hidden");return}
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.012){[weak self] in guard self != nil else{ticket.finish("not-visible");return};tick()}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.005){[weak self] in guard self != nil else{ticket.finish("not-visible");return};tick()}
         }
         tick()
     }
