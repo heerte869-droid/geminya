@@ -37,7 +37,7 @@ extension NativeEngine {
             guard let self,let overlay=self.overlay else {ticket?.finish("not-visible");return}
             // This is a bounded visual lease, independent of the observation's
             // input TTL. The worker still revalidates the actual input target.
-            let visibleUntil=millis()+15000
+            let visibleUntil=millis()+45000
             overlay.show(point:point,state:phase,actionID:actionID,pid:snapshot.pid,bundle:snapshot.bundle,processStart:snapshot.processStart,windowID:snapshot.windowID,frame:snapshot.frame,hitBelongsToWindow:{ [weak self] at in self?.hitMatchesWindow(at, snapshot.window, snapshot.pid) ?? false },stillAllowed:{ [weak self] in
                 guard let self else {return false}
                 guard ticket?.isCancelled != true else {return false}
@@ -80,7 +80,7 @@ extension NativeEngine {
         rawFocus=e?.element;defer {rawFocus=nil;state.endRawInput(generation)}
         cache.consume(s.id)
         var route="accessibility";var verified=false;var verification="Post-action state is returned; application effect must be reviewed."
-        let at:CGPoint = try actionPoint(p,snapshot:s,element:e)
+        let at:CGPoint = try actionPoint(p,action:action,snapshot:s,element:e)
         // The host supplies the current appearance preference with each
         // action, so a settings event cannot leave the next action on an old
         // motion mode. This changes no input authority.
@@ -91,8 +91,13 @@ extension NativeEngine {
         }
         let cursorActionID=UUID()
         defer { DispatchQueue.main.async { [weak self] in self?.overlay?.settle(actionID:cursorActionID) } }
-        let awaitVisual=cursorMotionEnabled && action != "wait" && action != "press"
-        let arrival=try presentCursor(point:at,phase:["type","setValue","selectText"].contains(action) ? "typing" : action == "wait" ? "waiting" : action == "click" ? "click" : "moving",actionID:cursorActionID,snapshot:s,generation:generation,awaitVisual:awaitVisual,animated:cursorMotionEnabled && action != "press")
+        let existingPoint:CGPoint? = Thread.isMainThread
+            ? self.overlay?.currentPoint(forWindow: s.windowID)
+            : DispatchQueue.main.sync { self.overlay?.currentPoint(forWindow: s.windowID) }
+        let alreadyAtTarget=existingPoint.map { hypot($0.x - at.x, $0.y - at.y) <= 1.0 } ?? false
+        let awaitVisual=cursorMotionEnabled && action != "wait" && action != "press" && (!alreadyAtTarget || action == "click")
+        let animated=cursorMotionEnabled && action != "press" && !alreadyAtTarget
+        let arrival=try presentCursor(point:at,phase:["type","setValue","selectText"].contains(action) ? "typing" : action == "wait" ? "waiting" : action == "click" ? "click" : "moving",actionID:cursorActionID,snapshot:s,generation:generation,awaitVisual:awaitVisual,animated:animated)
         if awaitVisual {_ = try revalidate(s,element:e)}
         let dispatchStart=state.dispatchCount
         do {
@@ -146,7 +151,26 @@ extension NativeEngine {
         case "click":
             let count=try boundedInt(p["count"],1,1,2);let button=p["button"] as? String ?? "left"
             guard ["left","right"].contains(button) else { throw NativeError("invalid_params","Only left and right clicks are supported") }
-            if let element=try semanticClickTarget(s,e,point:at),count==1,button=="left",axActions(element).contains(kAXPressAction) {
+            // In Electron / Chromium webviews, AXPress on AXTextField/AXTextArea/AXComboBox
+            // or non-button coordinate hits often fails to trigger DOM mousedown/focus/dropdowns.
+            // Prefer targeted pointer ONLY when SkyLight + Input Monitoring + exact active/main
+            // window + non-frameless target are all satisfied, and keep semantic AXPress for
+            // native buttons (AXButton/AXCheckBox/AXRadioButton/AXMenuItem/AXPopUpButton).
+            let semanticTarget = try semanticClickTarget(s,e,point:at)
+            let targetRole = e?.role ?? semanticTarget.flatMap { axString($0,kAXRoleAttribute) }
+            let isNativeButton = targetRole.map { [kAXButtonRole,kAXCheckBoxRole,kAXRadioButtonRole,kAXMenuItemRole,kAXPopUpButtonRole].contains($0) } ?? false
+            let explicitCoords = (p["x"] != nil || p["y"] != nil) && e == nil
+            let hasWindowMain:Bool = {
+                let root = AXUIElementCreateApplication(s.pid)
+                guard let w = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute) else { return false }
+                return CFEqual(w,t.element)
+            }()
+            let canTargetedPointer = privateInput.available && privateInput.enabled && CGPreflightListenEventAccess() && hasWindowMain && (e == nil || e!.frame != nil)
+            let preferPointer = canTargetedPointer && (
+                (explicitCoords && !isNativeButton) ||
+                (e != nil && [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(e!.role))
+            )
+            if !preferPointer,let element=semanticTarget,count==1,button=="left",axActions(element).contains(kAXPressAction) {
                 if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
                 try state.dispatch(generation) { guard AXUIElementPerformAction(element,kAXPressAction as CFString) == .success else { throw NativeError("delivery_failed","AXPress was rejected") } }
                 verification="AXPress accepted; action effect is not inferred from the transport response."
@@ -169,8 +193,8 @@ extension NativeEngine {
             try state.dispatch(generation) { guard AXUIElementPerformAction(e.element,action as CFString) == .success else { throw NativeError("delivery_failed","AX action rejected") } }
         case "press":
             let chord=try KeyChord.parse(str(p,"key",max:128))
-            if mode != "preserve" {try prepareKeyboard(s,t,p,generation:generation);try key(chord,snapshot:s,target:t,generation:generation);route="app-key"}
-            else {try targetedKey(chord,snapshot:s,target:t,generation:generation);route="targeted-key"}
+            if mode != "preserve" {try prepareKeyboard(s,t,p,generation:generation);try key(chord,point:at,snapshot:s,target:t,generation:generation);route="app-key"}
+            else {try targetedKey(chord,point:at,snapshot:s,target:t,generation:generation);route="targeted-key"}
         case "scroll":
             let direction=try str(p,"direction",max:8)
             guard ["up","down","left","right"].contains(direction) else { throw NativeError("invalid_params","Invalid scroll direction") }
@@ -209,10 +233,16 @@ extension NativeEngine {
         default: throw NativeError("unsupported","Unsupported native action")
         }
         try state.check(generation)
-        // Bounds settling time and checks cancellation; no arbitrary sleeps or replay.
-        let settle=Date().addingTimeInterval(0.12)
-        while Date()<settle { try state.check(generation);Thread.sleep(forTimeInterval:0.02) }
-        let post=try observe(["bundleId":s.bundle,"windowId":Int(s.windowID),"deniedOrigins":s.deniedOrigins],generation:generation)
+        // Action-tuned settling time with cancellation checks; avoids flat 120ms drag on fast edits.
+        let settleDuration:TimeInterval = ["setValue","selectText"].contains(action) ? 0.02
+            : ["press","type"].contains(action) ? 0.035
+            : action == "wait" ? 0.0
+            : 0.07
+        if settleDuration > 0 {
+            let settle=Date().addingTimeInterval(settleDuration)
+            while Date()<settle { try state.check(generation);Thread.sleep(forTimeInterval:0.01) }
+        }
+        let post=try observe(["bundleId":s.bundle,"windowId":Int(s.windowID),"deniedOrigins":s.deniedOrigins,"maxNodes":s.maxNodes,"maxDepth":s.maxDepth],generation:generation)
         return ["dispatch":["route":route,"dispatched":state.dispatchCount != dispatchStart,"verified":verified,"verification":verification,"cursorArrival":arrival],"snapshot":post]
         } catch {
             if state.dispatchCount != dispatchStart {
@@ -249,12 +279,37 @@ extension NativeEngine {
         try state.dispatch(generation) { guard AXUIElementSetAttributeValue(e.element,kAXSelectedTextRangeAttribute as CFString,axRange) == .success else { throw NativeError("delivery_failed","Selection was rejected") } }
         var read=CFRange();guard let result=ax(e.element,kAXSelectedTextRangeAttribute),CFGetTypeID(result)==AXValueGetTypeID(),AXValueGetValue(result as! AXValue,.cfRange,&read),read.location==range.location,read.length==range.length else { throw NativeError("verification_failed","Selection read-back did not match") }
     }
-    func actionPoint(_ p:[String:Any],snapshot s:SnapshotRecord,element:ElementRecord?) throws -> CGPoint {
+    func actionPoint(_ p:[String:Any],action:String,snapshot s:SnapshotRecord,element:ElementRecord?) throws -> CGPoint {
         if p["x"] != nil || p["y"] != nil {
             guard let x=p["x"] as? Double,let y=p["y"] as? Double,x.isFinite,y.isFinite,x>=0,y>=0,x<s.frame.width,y<s.frame.height else { throw NativeError("invalid_params","Coordinates must be finite window-local points inside target") }
             return CGPoint(x:s.frame.minX+x,y:s.frame.minY+y)
         }
         if let frame=element?.frame { return CGPoint(x:frame.midX,y:frame.midY) }
+        // Only keep keyboard/wait actions anchored on the visible focused input control
+        // (or existing cursor position on this window). Window-level scroll stays centered.
+        if ["press","type","wait"].contains(action) {
+            let root=AXUIElementCreateApplication(s.pid)
+            if let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID() {
+                let focusedEl=focused as! AXUIElement
+                if !isSecure(focusedEl),let owner=ax(focusedEl,kAXWindowAttribute),CFEqual(owner,s.window),
+                   let f=axFrame(focusedEl),f.width>0,f.height>0,
+                   s.frame.width>8,s.frame.height>8,s.frame.intersects(f),
+                   f.width<s.frame.width*0.92,f.height<s.frame.height*0.85 {
+                    let visible=f.intersection(s.frame)
+                    if !visible.isNull,visible.width>0,visible.height>0 {
+                        let cx=min(max(visible.midX,s.frame.minX+4),s.frame.maxX-4)
+                        let cy=min(max(visible.midY,s.frame.minY+4),s.frame.maxY-4)
+                        return CGPoint(x:cx,y:cy)
+                    }
+                }
+            }
+            let existing:CGPoint? = Thread.isMainThread
+                ? self.overlay?.currentPoint(forWindow:s.windowID)
+                : DispatchQueue.main.sync(execute:{ self.overlay?.currentPoint(forWindow:s.windowID) })
+            if let existing,s.frame.contains(existing) {
+                return existing
+            }
+        }
         return CGPoint(x:s.frame.midX,y:s.frame.midY)
     }
     func semanticClickTarget(_ s:SnapshotRecord,_ e:ElementRecord?,point:CGPoint) throws -> AXUIElement? {
@@ -288,7 +343,7 @@ extension NativeEngine {
     func checkForegroundIdentity(_ target:WindowTarget) throws {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier==target.app.processIdentifier else { throw NativeError("focus_changed","Target is no longer foreground") }
         let root=AXUIElementCreateApplication(target.app.processIdentifier)
-        guard let focused=ax(root,kAXFocusedWindowAttribute),CFEqual(focused,target.element) else { throw NativeError("focus_changed","The exact target window is not focused") }
+        guard let focused=ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute),CFEqual(focused,target.element) else { throw NativeError("focus_changed","The exact target window is not focused") }
         if let element=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(element)==AXUIElementGetTypeID(),isSecure(element as! AXUIElement) {throw NativeError("secure_content","Focused secure control cannot receive input")}
     }
     func checkKeyboardTarget(_ target:WindowTarget) throws {
@@ -301,14 +356,16 @@ extension NativeEngine {
     private func prepareKeyboard(_ s:SnapshotRecord,_ t:WindowTarget,_ p:[String:Any],generation:UInt64) throws {
         guard p["foregroundApproved"] as? Bool == true, s.complete else {throw NativeError("incomplete_observation","A fresh, complete and admitted action is required")}
         try assertCaptureSafety(s)
-        if t.app.isActive {try foreground(t,p,generation:generation)}
-        else if rawFocus == nil {throw NativeError("element_required","Use an observed input ref for a background keyboard action")}
+        // Always enforce full foreground raw-input preflight (beginRawInput, Input Monitoring,
+        // WhaleEvents cancellation tap, held-input check, and active target verification).
+        // Background keyboard input belongs exclusively on mode="preserve" (targetedKey/Unicode).
+        try foreground(t,p,generation:generation)
         try checkKeyRecipient(s,t,generation:generation)
     }
     private func checkKeyRecipient(_ s:SnapshotRecord,_ t:WindowTarget,generation:UInt64) throws {
         try state.check(generation);_=try revalidate(s)
         let root=AXUIElementCreateApplication(s.pid)
-        guard let window=ax(root,kAXFocusedWindowAttribute),CFEqual(window,t.element) else {throw NativeError("focus_changed","The application no longer owns this focus target")}
+        guard let window=ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute),CFEqual(window,t.element) else {throw NativeError("focus_changed","The application no longer owns this focus target")}
         try checkKeyboardTarget(t)
     }
     private func releaseKey(_ event:CGEvent,_ s:SnapshotRecord) {
@@ -320,26 +377,70 @@ extension NativeEngine {
         try state.check(generation);_=try revalidate(s);try checkForegroundIdentity(t)
     }
     enum PointerPhase { case down,up,drag }
-    func key(_ chord:KeyChord,snapshot:SnapshotRecord,target:WindowTarget,generation:UInt64) throws {
+    private func verifyBetweenKeyDownAndUp(_ snapshot:SnapshotRecord,_ target:WindowTarget,wasActive:Bool,generation:UInt64) throws {
+        try state.check(generation)
+        guard !target.app.isTerminated,processStartIdentity(for:target.app)==snapshot.processStart else {
+            throw NativeError("stale_snapshot","Target process changed mid-keystroke")
+        }
+        if wasActive {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier==target.app.processIdentifier else {
+                throw NativeError("focus_changed","Target is no longer foreground")
+            }
+        }
+        let root=AXUIElementCreateApplication(target.app.processIdentifier)
+        if let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID(),isSecure(focused as! AXUIElement) {
+            throw NativeError("secure_content","Focused secure control cannot receive key-up")
+        }
+    }
+    func key(_ chord:KeyChord,point:CGPoint?=nil,snapshot:SnapshotRecord,target:WindowTarget,generation:UInt64) throws {
         try checkKeyRecipient(snapshot,target,generation:generation)
-        guard let down=CGEvent(keyboardEventSource:nil,virtualKey:chord.code,keyDown:true),let up=CGEvent(keyboardEventSource:nil,virtualKey:chord.code,keyDown:false) else { throw NativeError("delivery_failed","Cannot construct key event") }
+        let wasActive=target.app.isActive
+        let src=CGEventSource(stateID:.hidSystemState)
+        guard let down=CGEvent(keyboardEventSource:src,virtualKey:chord.code,keyDown:true),let up=CGEvent(keyboardEventSource:src,virtualKey:chord.code,keyDown:false) else { throw NativeError("delivery_failed","Cannot construct key event") }
         down.flags=chord.flags;up.flags=chord.flags
-        for event in [down,up] {event.setIntegerValueField(.eventSourceUserData,value:WhaleEvents.tag)}
+        // Respect SkyLight keyboard denylist; only stamp/route via SkyLight when admitted for keyboard.
+        let useSkyLight = (try? privateInput.require(snapshot.bundle,keyboard:true)) != nil
+        if useSkyLight {
+            let pt=point ?? CGPoint(x:snapshot.frame.midX,y:snapshot.frame.midY)
+            let local=CGPoint(x:pt.x-snapshot.frame.minX,y:pt.y-snapshot.frame.minY)
+            let group=Int64.random(in:1...Int64.max)
+            for event in [down,up] { try privateInput.stamp(event,pid:snapshot.pid,window:snapshot.windowID,local:local,group:group) }
+        } else {
+            for event in [down,up] {event.setIntegerValueField(.eventSourceUserData,value:WhaleEvents.tag)}
+        }
         let token="foreground-key-\(chord.code)"
-        try state.dispatchTracking(generation,token:token,release:{[weak self] in self?.releaseKey(up,snapshot)}) {down.postToPid(snapshot.pid)}
-        try checkKeyRecipient(snapshot,target,generation:generation)
-        try state.dispatchRelease(generation,token:token) { up.postToPid(snapshot.pid) }
+        let sendEvent:(CGEvent) throws -> Void = { event in
+            if useSkyLight { try self.privateInput.send(event,pid:snapshot.pid) }
+            else { event.postToPid(snapshot.pid) }
+        }
+        let cleanup:()->Void = { [weak self] in
+            guard let self else { return }
+            if useSkyLight {
+                guard let app=NSRunningApplication(processIdentifier:snapshot.pid),!app.isTerminated,app.bundleIdentifier==snapshot.bundle,processStartIdentity(for:app)==snapshot.processStart else { return }
+                try? self.privateInput.send(up,pid:snapshot.pid)
+            } else {
+                self.releaseKey(up,snapshot)
+            }
+        }
+        var sendErr:Error?
+        try state.dispatchTracking(generation,token:token,release:cleanup) { do { try sendEvent(down) } catch { sendErr=error } }
+        if let sendErr { state.removeRelease(token); throw sendErr }
+        Thread.sleep(forTimeInterval:0.012)
+        try verifyBetweenKeyDownAndUp(snapshot,target,wasActive:wasActive,generation:generation)
+        try state.dispatchRelease(generation,token:token) { do { try sendEvent(up) } catch { sendErr=error } }
+        if let sendErr { throw sendErr }
     }
     func typeUnicode(_ text:String,snapshot:SnapshotRecord,target:WindowTarget,generation:UInt64) throws {
         for character in text {
             try checkKeyRecipient(snapshot,target,generation:generation)
+            let wasActive=target.app.isActive
             let units=Array(String(character).utf16)
             guard units.count<=128,let down=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),let up=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { throw NativeError("unsupported","Unicode grapheme exceeds input limit") }
             units.withUnsafeBufferPointer { buffer in down.keyboardSetUnicodeString(stringLength:units.count,unicodeString:buffer.baseAddress!);up.keyboardSetUnicodeString(stringLength:units.count,unicodeString:buffer.baseAddress!) }
             down.flags=[];up.flags=[]
             for event in [down,up] { event.setIntegerValueField(.eventSourceUserData,value:WhaleEvents.tag) }
             try state.dispatchTracking(generation,token:"foreground-unicode",release:{[weak self] in self?.releaseKey(up,snapshot)}) {down.postToPid(snapshot.pid)}
-            try checkKeyRecipient(snapshot,target,generation:generation)
+            try verifyBetweenKeyDownAndUp(snapshot,target,wasActive:wasActive,generation:generation)
             try state.dispatchRelease(generation,token:"foreground-unicode") { up.postToPid(snapshot.pid) }
             Thread.sleep(forTimeInterval:0.005)
         }

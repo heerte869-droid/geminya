@@ -65,7 +65,7 @@ final class SkyLightBridge {
     }
 }
 extension NativeEngine {
-    func backgroundPreflight(_ s:SnapshotRecord,_ t:WindowTarget,keyboard:Bool,generation:UInt64) throws {
+    func backgroundPreflight(_ s:SnapshotRecord,_ t:WindowTarget,keyboard:Bool,verifyRawFocus:Bool=true,generation:UInt64) throws {
         try privateInput.require(s.bundle,keyboard:keyboard)
         try state.beginRawInput(generation)
         guard CGPreflightListenEventAccess() else {throw NativeError("permission_denied","Targeted raw input requires Input Monitoring for human-input cancellation")}
@@ -81,16 +81,19 @@ extension NativeEngine {
         let activeAppWindow = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute)
         guard let window=activeAppWindow,CFEqual(window,t.element) else {throw NativeError("background_unavailable","Exact target is not the application's existing focused or main window")}
         if keyboard {
-            guard let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID() else {throw NativeError("background_unavailable","No exact focused input element is exposed")}
-            let element=focused as! AXUIElement
-            if let expected=rawFocus,!CFEqual(element,expected) {throw NativeError("focus_changed","Focused input does not match the requested elementRef")}
-            guard !isSecure(element),let owner=ax(element,kAXWindowAttribute),CFEqual(owner,t.element) else {throw NativeError("secure_content","Focused element is secure or belongs to another window")}
+            if let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID() {
+                let element=focused as! AXUIElement
+                if verifyRawFocus,let expected=rawFocus,!CFEqual(element,expected) {throw NativeError("focus_changed","Focused input does not match the requested elementRef")}
+                guard !isSecure(element),let owner=ax(element,kAXWindowAttribute),CFEqual(owner,t.element) else {throw NativeError("secure_content","Focused element is secure or belongs to another window")}
+            } else if verifyRawFocus {
+                throw NativeError("background_unavailable","No exact focused input element is exposed")
+            }
         }
         // Refuse if any visible field became secure after the original observation.
         try assertCaptureSafety(s)
     }
-    func targetedDispatch(_ event:CGEvent,_ s:SnapshotRecord,_ t:WindowTarget,generation:UInt64,keyboard:Bool=false,tracking:(String,()->Void)?=nil,releaseToken:String?=nil) throws {
-        try backgroundPreflight(s,t,keyboard:keyboard,generation:generation)
+    func targetedDispatch(_ event:CGEvent,_ s:SnapshotRecord,_ t:WindowTarget,generation:UInt64,keyboard:Bool=false,verifyRawFocus:Bool=true,tracking:(String,()->Void)?=nil,releaseToken:String?=nil) throws {
+        try backgroundPreflight(s,t,keyboard:keyboard,verifyRawFocus:verifyRawFocus,generation:generation)
         let previous=NSWorkspace.shared.frontmostApplication?.processIdentifier
         let cursor=CGEvent(source:nil)?.location
         if let (token,release)=tracking {
@@ -118,22 +121,26 @@ extension NativeEngine {
         try privateInput.stamp(release,pid:s.pid,window:s.windowID,local:local,group:group,button:Int64(b.rawValue),count:Int64(count))
         let token="targeted-pointer-\(b.rawValue)"
         let cleanup:()->Void = { [weak self] in
-            guard let self,let app=NSRunningApplication(processIdentifier:s.pid),app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return}
+            guard let self,let app=NSRunningApplication(processIdentifier:s.pid),!app.isTerminated,app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return}
             try? self.privateInput.send(release,pid:s.pid)
         }
         try targetedDispatch(event,s,t,generation:generation,tracking:phase != .up ? (token,cleanup) : nil,releaseToken:phase == .up ? token : nil)
     }
-    func targetedKey(_ chord:KeyChord,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
-        guard let down=CGEvent(keyboardEventSource:nil,virtualKey:chord.code,keyDown:true),let up=CGEvent(keyboardEventSource:nil,virtualKey:chord.code,keyDown:false) else {throw NativeError("delivery_failed","Cannot create targeted key event")}
+    func targetedKey(_ chord:KeyChord,point:CGPoint?=nil,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
+        let src=CGEventSource(stateID:.hidSystemState)
+        guard let down=CGEvent(keyboardEventSource:src,virtualKey:chord.code,keyDown:true),let up=CGEvent(keyboardEventSource:src,virtualKey:chord.code,keyDown:false) else {throw NativeError("delivery_failed","Cannot create targeted key event")}
         down.flags=chord.flags;up.flags=chord.flags
+        let pt=point ?? CGPoint(x:s.frame.midX,y:s.frame.midY)
+        let local=CGPoint(x:pt.x-s.frame.minX,y:pt.y-s.frame.minY)
         let group=Int64.random(in:1...Int64.max)
-        for event in [down,up] {try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:CGPoint(x:s.frame.width/2,y:s.frame.height/2),group:group)}
+        for event in [down,up] {try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:local,group:group)}
         let token="targeted-key-\(chord.code)"
         let cleanup:()->Void = {[weak self] in
-            guard let self,let app=NSRunningApplication(processIdentifier:s.pid),app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return};try? self.privateInput.send(up,pid:s.pid)
+            guard let self,let app=NSRunningApplication(processIdentifier:s.pid),!app.isTerminated,app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return};try? self.privateInput.send(up,pid:s.pid)
         }
-        try targetedDispatch(down,s,t,generation:generation,keyboard:true,tracking:(token,cleanup))
-        try targetedDispatch(up,s,t,generation:generation,keyboard:true,releaseToken:token)
+        try targetedDispatch(down,s,t,generation:generation,keyboard:true,verifyRawFocus:true,tracking:(token,cleanup))
+        Thread.sleep(forTimeInterval:0.012)
+        try targetedDispatch(up,s,t,generation:generation,keyboard:true,verifyRawFocus:false,releaseToken:token)
     }
     func targetedUnicode(_ text:String,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
         for character in text {
@@ -143,10 +150,10 @@ extension NativeEngine {
             let group=Int64.random(in:1...Int64.max)
             for event in [down,up] {event.flags=[];try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:CGPoint(x:s.frame.width/2,y:s.frame.height/2),group:group)}
             let cleanup:()->Void = {[weak self] in
-                guard let self,let app=NSRunningApplication(processIdentifier:s.pid),app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return};try? self.privateInput.send(up,pid:s.pid)
+                guard let self,let app=NSRunningApplication(processIdentifier:s.pid),!app.isTerminated,app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return};try? self.privateInput.send(up,pid:s.pid)
             }
             try targetedDispatch(down,s,t,generation:generation,keyboard:true,tracking:("targeted-unicode",cleanup))
-            try targetedDispatch(up,s,t,generation:generation,keyboard:true,releaseToken:"targeted-unicode")
+            try targetedDispatch(up,s,t,generation:generation,keyboard:true,verifyRawFocus:false,releaseToken:"targeted-unicode")
             Thread.sleep(forTimeInterval:0.005)
         }
     }

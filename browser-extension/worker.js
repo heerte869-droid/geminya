@@ -540,9 +540,15 @@ async function captureScreenshot(owner, tabId, { activate = false } = {}) {
     .catch(() => {});
   try {
     await new Promise((resolve) => setTimeout(resolve, 40));
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    // Re-verify active tab identity & HTTP(S) URL immediately before captureVisibleTab
+    // to eliminate any TOCTOU window if the user switched to a non-HTTP(S) tab.
+    const liveTab = await chrome.tabs.get(tabId);
+    if (!liveTab || !liveTab.active || liveTab.windowId !== tab.windowId || !isHttpUrl(liveTab.url)) {
+      throw new Error('截图前目标标签页已切换或不再是受支持的 HTTP(S) 页面，已安全中止截图');
+    }
+    const dataUrl = await chrome.tabs.captureVisibleTab(liveTab.windowId, { format: 'png' });
     const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
-    return { base64, mediaType: 'image/png', url: tab.url, title: tab.title || '' };
+    return { base64, mediaType: 'image/png', url: liveTab.url, title: liveTab.title || '' };
   } finally {
     await chrome.scripting
       .executeScript({

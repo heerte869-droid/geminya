@@ -180,16 +180,71 @@ func ax(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
 func axString(_ e: AXUIElement, _ key: String, limit: Int=4096) -> String? {
     guard let value=ax(e,key) as? String else { return nil }; return String(value.prefix(limit))
 }
+private let observeTier1Attrs: [String] = [
+    kAXRoleAttribute,
+    kAXSubroleAttribute,
+    "AXProtectedContent",
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+    kAXEnabledAttribute,
+]
+private let observeTier2Attrs: [String] = [
+    "AXIdentifier",
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXValueAttribute,
+    kAXSelectedTextRangeAttribute,
+    kAXChildrenAttribute,
+]
+func isBenignAXError(_ code: AXError) -> Bool {
+    code == .success || code == .noValue || code == .attributeUnsupported
+}
+func decodeAXBatchSlot(_ raw: CFTypeRef) -> (value: CFTypeRef?, error: AXError) {
+    if CFGetTypeID(raw) == CFNullGetTypeID() {
+        return (nil, .noValue)
+    }
+    if CFGetTypeID(raw) == AXValueGetTypeID() {
+        let boxed = raw as! AXValue
+        if AXValueGetType(boxed) == .axError {
+            var code: AXError = .failure
+            AXValueGetValue(boxed, .axError, &code)
+            return (nil, code)
+        }
+    }
+    return (raw, .success)
+}
+func axBatch(_ element: AXUIElement, _ keys: [String]) -> [(value: CFTypeRef?, error: AXError)]? {
+    var cfValues: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &cfValues)
+    guard status == .success, let arr = cfValues as? [AnyObject], arr.count == keys.count else { return nil }
+    return arr.map { decodeAXBatchSlot($0 as CFTypeRef) }
+}
+func axFrameFrom(_ p: CFTypeRef?, _ s: CFTypeRef?) -> CGRect? {
+    guard let p, CFGetTypeID(p) == AXValueGetTypeID(), let s, CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero; var size = CGSize.zero
+    guard AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &size), size.width > 0, size.height > 0 else { return nil }
+    return CGRect(origin: point, size: size)
+}
 func axFrame(_ e: AXUIElement) -> CGRect? {
-    guard let p=ax(e,kAXPositionAttribute), CFGetTypeID(p)==AXValueGetTypeID(), let s=ax(e,kAXSizeAttribute), CFGetTypeID(s)==AXValueGetTypeID() else { return nil }
-    var point=CGPoint.zero; var size=CGSize.zero
-    guard AXValueGetValue(p as! AXValue,.cgPoint,&point), AXValueGetValue(s as! AXValue,.cgSize,&size), size.width>0,size.height>0 else { return nil }
-    return CGRect(origin:point,size:size)
+    axFrameFrom(ax(e, kAXPositionAttribute), ax(e, kAXSizeAttribute))
 }
 func axActions(_ e: AXUIElement) -> [String] { var actions: CFArray?; guard AXUIElementCopyActionNames(e,&actions) == .success else { return [] }; return (actions as? [String] ?? []).prefix(32).map { String($0.prefix(128)) } }
+func isSecureValues(role: String?, subrole: String?, protectedContent: CFTypeRef?) -> Bool {
+    let r = role ?? ""; let sub = subrole ?? ""
+    return r.lowercased().contains("secure") || sub.lowercased().contains("secure") || (protectedContent as? Bool == true)
+}
 func isSecure(_ e: AXUIElement) -> Bool {
-    let role=axString(e,kAXRoleAttribute) ?? ""; let sub=axString(e,kAXSubroleAttribute) ?? ""
-    return role.lowercased().contains("secure") || sub.lowercased().contains("secure") || (ax(e,"AXProtectedContent") as? Bool == true)
+    if let slots = axBatch(e, [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent"]) {
+        if !isBenignAXError(slots[0].error) || !isBenignAXError(slots[1].error) || !isBenignAXError(slots[2].error) {
+            return true
+        }
+        return isSecureValues(role: slots[0].value as? String, subrole: slots[1].value as? String, protectedContent: slots[2].value)
+    }
+    var rVal: CFTypeRef?; let rErr = AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &rVal)
+    var sVal: CFTypeRef?; let sErr = AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &sVal)
+    var pVal: CFTypeRef?; let pErr = AXUIElementCopyAttributeValue(e, "AXProtectedContent" as CFString, &pVal)
+    if !isBenignAXError(rErr) || !isBenignAXError(sErr) || !isBenignAXError(pErr) { return true }
+    return isSecureValues(role: rVal as? String, subrole: sVal as? String, protectedContent: pVal)
 }
 func fingerprintValue(_ value:CFTypeRef?) -> String {
     guard let value else {return "<unavailable>"}
@@ -201,14 +256,21 @@ func fingerprintValue(_ value:CFTypeRef?) -> String {
     }
     return "<CF-type:\(CFGetTypeID(value))>"
 }
+private let fingerprintAttrs: [String] = [kAXRoleAttribute,"AXIdentifier",kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXEnabledAttribute]
+func computeFingerprint(values: [CFTypeRef?], actions: [String]) -> Int {
+    var hash = Hasher()
+    for (i, attribute) in fingerprintAttrs.enumerated() {
+        hash.combine(attribute); hash.combine(fingerprintValue(i < values.count ? values[i] : nil))
+    }
+    hash.combine(actions.sorted())
+    return hash.finalize()
+}
 func axFingerprint(_ element:AXUIElement) -> Int {
     guard !isSecure(element) else {return 0}
-    var hash=Hasher()
-    for attribute in [kAXRoleAttribute,"AXIdentifier",kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXEnabledAttribute] {
-        hash.combine(attribute);hash.combine(fingerprintValue(ax(element,attribute)))
+    if let slots = axBatch(element, fingerprintAttrs) {
+        return computeFingerprint(values: slots.map(\.value), actions: axActions(element))
     }
-    hash.combine(axActions(element).sorted())
-    return hash.finalize()
+    return computeFingerprint(values: fingerprintAttrs.map { ax(element, $0) }, actions: axActions(element))
 }
 struct ElementRecord {
     let element: AXUIElement
@@ -267,6 +329,11 @@ struct SnapshotRecord {
     let complete: Bool
     let tree: [[String: Any]]
     var deniedOrigins: [String]
+    let maxNodes: Int
+    let maxDepth: Int
+    init(id: String, bundle: String, pid: pid_t, processStart: ProcessStartIdentity, windowID: CGWindowID, window: AXUIElement, frame: CGRect, generation: UInt64, at: Double, elements: [String: ElementRecord], secure: Bool, complete: Bool, tree: [[String: Any]], deniedOrigins: [String], maxNodes: Int = 250, maxDepth: Int = 16) {
+        self.id = id; self.bundle = bundle; self.pid = pid; self.processStart = processStart; self.windowID = windowID; self.window = window; self.frame = frame; self.generation = generation; self.at = at; self.elements = elements; self.secure = secure; self.complete = complete; self.tree = tree; self.deniedOrigins = deniedOrigins; self.maxNodes = maxNodes; self.maxDepth = maxDepth
+    }
 }
 final class SnapshotStore {
     private var snapshots:[String:SnapshotRecord]=[:]
@@ -544,20 +611,45 @@ final class NativeEngine: @unchecked Sendable {
             let (e,depth,path)=queue[cursor]; cursor+=1
             if !visited.insert(e) {continue}
             if cursor>traversalLimit || tree.count>=maxNodes { truncated=true; break }
-            let ref=UUID().uuidString; let role=axString(e,kAXRoleAttribute) ?? "AXUnknown"; let secret=isSecure(e); secure = secure || secret
+            let ref=UUID().uuidString
+            // Tier 1: query ONLY security & geometry attributes first (zero read of value/children on secure controls).
+            let tier1=axBatch(e,observeTier1Attrs)
+            let roleRaw=(tier1 != nil ? tier1![0].value as? String : axString(e,kAXRoleAttribute))
+            let role=roleRaw.map { String($0.prefix(4096)) } ?? "AXUnknown"
+            let secret:Bool
+            if let tier1 {
+                let secErr = !isBenignAXError(tier1[0].error) || !isBenignAXError(tier1[1].error) || !isBenignAXError(tier1[2].error)
+                if secErr { complete=false }
+                secret = secErr || isSecureValues(role:tier1[0].value as? String,subrole:tier1[1].value as? String,protectedContent:tier1[2].value)
+            } else {
+                secret=isSecure(e)
+            }
+            secure = secure || secret
+            // Tier 2: only read sensitive text/value/children attributes AFTER proving !secret.
+            let tier2 = secret ? nil : axBatch(e,observeTier2Attrs)
             if filterRole == nil || role == filterRole {
-            let frame=axFrame(e)
-            elements[ref]=ElementRecord(element:e,frame:frame,role:role,secure:secret,path:path,fingerprint:axFingerprint(e))
-            var row:[String:Any] = ["ref":ref,"role":role,"enabled":ax(e,kAXEnabledAttribute) as? Bool ?? true,"actions":secret ? [] : axActions(e),"depth":depth,"secure":secret]
+            let frame=tier1 != nil ? axFrameFrom(tier1![3].value,tier1![4].value) : axFrame(e)
+            let actions=secret ? [] : axActions(e)
+            let enabledCF = tier1 != nil ? tier1![5].value : ax(e,kAXEnabledAttribute)
+            let fp:Int
+            if secret { fp=0 }
+            else if let tier1, let tier2 {
+                fp=computeFingerprint(values:[tier1[0].value,tier2[0].value,tier2[1].value,tier2[2].value,tier2[3].value,tier2[4].value,tier1[5].value],actions:actions)
+            } else {
+                fp=axFingerprint(e)
+            }
+            elements[ref]=ElementRecord(element:e,frame:frame,role:role,secure:secret,path:path,fingerprint:fp)
+            let enabledVal=enabledCF as? Bool ?? true
+            var row:[String:Any] = ["ref":ref,"role":role,"enabled":enabledVal,"actions":actions,"depth":depth,"secure":secret]
             if role=="AXRadioButton",!secret {
                 if let selected=ax(e,kAXSelectedAttribute) as? Bool {row["selected"]=selected}
-                else if let value=ax(e,kAXValueAttribute) as? NSNumber {row["selected"]=value.intValue==1}
+                else if let value=(tier2 != nil ? tier2![3].value : ax(e,kAXValueAttribute)) as? NSNumber {row["selected"]=value.intValue==1}
             }
             if let frame { row["frame"]=rectJSON(CGRect(x:frame.minX-t.frame.minX,y:frame.minY-t.frame.minY,width:frame.width,height:frame.height)) }
             if !secret {
-                if let title=axString(e,kAXTitleAttribute,limit:512) { row["title"]=title }
-                if let desc=axString(e,kAXDescriptionAttribute,limit:512) { row["description"]=desc }
-                if let value=axString(e,kAXValueAttribute) { row["value"]=value }
+                if let title=(tier2 != nil ? tier2![1].value as? String : axString(e,kAXTitleAttribute,limit:512)) { row["title"]=String(title.prefix(512)) }
+                if let desc=(tier2 != nil ? tier2![2].value as? String : axString(e,kAXDescriptionAttribute,limit:512)) { row["description"]=String(desc.prefix(512)) }
+                if let value=(tier2 != nil ? tier2![3].value as? String : axString(e,kAXValueAttribute)) { row["value"]=String(value.prefix(4096)) }
                 if ["AXTextField","AXComboBox","AXTextArea"].contains(role) {
                     if let hint=axString(e,"AXPlaceholderValue",limit:240), !hint.isEmpty {row["placeholder"]=hint}
                     var writable=DarwinBoolean(false)
@@ -567,17 +659,24 @@ final class NativeEngine: @unchecked Sendable {
             tree.append(row)
             }
             if secret { continue }
-            var children:CFTypeRef?
-            let result=AXUIElementCopyAttributeValue(e,kAXChildrenAttribute as CFString,&children)
-            if result != .success && result != .attributeUnsupported && result != .noValue { complete=false }
-            if let list=children as? [AXUIElement],!list.isEmpty {
+            let childrenVal:CFTypeRef?
+            let result:AXError
+            if let tier2 {
+                childrenVal=tier2[5].value; result=tier2[5].error
+            } else {
+                var c:CFTypeRef?
+                result=AXUIElementCopyAttributeValue(e,kAXChildrenAttribute as CFString,&c)
+                childrenVal=c
+            }
+            if !isBenignAXError(result) { complete=false }
+            if let list=childrenVal as? [AXUIElement],!list.isEmpty {
                 if depth>=maxDepth { truncated=true; continue }
                 for (i,child) in list.prefix(traversalLimit+1).enumerated() { queue.append((child,depth+1,path+[i])) }
                 if list.count>traversalLimit+1 { truncated=true }
             }
         }
         guard processStartIdentity(for:t.app)==processIdentity else {throw NativeError("stale_snapshot","Target process changed during observation")}
-        let rec=SnapshotRecord(id:snapshotID,bundle:bundle,pid:t.app.processIdentifier,processStart:processIdentity,windowID:t.id,window:t.element,frame:t.frame,generation:generation,at:millis(),elements:elements,secure:secure,complete:complete && !truncated,tree:tree,deniedOrigins:denied)
+        let rec=SnapshotRecord(id:snapshotID,bundle:bundle,pid:t.app.processIdentifier,processStart:processIdentity,windowID:t.id,window:t.element,frame:t.frame,generation:generation,at:millis(),elements:elements,secure:secure,complete:complete && !truncated,tree:tree,deniedOrigins:denied,maxNodes:maxNodes,maxDepth:maxDepth)
         _=try revalidate(rec)
         cache.put(rec)
         var warnings:[String]=[]
@@ -760,6 +859,26 @@ func coreSelfTest() throws -> [String:Any] {
     try expect(completedUps==1,"paused release cannot post an additional up")
     let stamps=Dictionary(uniqueKeysWithValues:SkyLightBridge.stamps(pid:42,window:77,group:9,phase:3,button:0,count:2))
     try expect(stamps[40]==42 && stamps[51]==77 && stamps[91]==77 && stamps[92]==77 && stamps[58]==9,"private exact PID/window routing plan")
+    var errCode:AXError = .noValue
+    let boxedErr=AXValueCreate(.axError,&errCode)!
+    let decodedErr=decodeAXBatchSlot(boxedErr)
+    try expect(decodedErr.value == nil && decodedErr.error == .noValue,"batch AX error slot decodes to nil and exact AXError")
+    let decodedStr=decodeAXBatchSlot("hello" as CFString)
+    try expect((decodedStr.value as? String) == "hello" && decodedStr.error == .success,"batch AX string slot decodes cleanly")
+    let decodedNull=decodeAXBatchSlot(kCFNull)
+    try expect(decodedNull.value == nil && decodedNull.error == .noValue,"batch AX kCFNull slot decodes to nil/noValue")
+    try expect(!isBenignAXError(.cannotComplete) && isBenignAXError(.noValue) && isBenignAXError(.attributeUnsupported),"security AX error classification fails closed")
+    try expect(forbiddenOrigin("blob:http://127.0.0.1:59721/550e8400-e29b",denied:["http://127.0.0.1:59721"]),"blob control-plane origin is forbidden")
+    try expect(isBrowserBundle("com.kagi.kagimacOS") && isBrowserBundle("com.duckduckgo.macos.browser"),"expanded browser bundle list catches secondary browsers")
+    try expect(isOwnAppBundleFileURL("file:///Applications/Demo.app/Contents/Resources/index.html",appBundleURL:URL(fileURLWithPath:"/Applications/Demo.app")),"own app bundle file URL admitted")
+    try expect(!isOwnAppBundleFileURL("file:///Users/het/studio.html",appBundleURL:URL(fileURLWithPath:"/Applications/Demo.app")),"external file URL outside app bundle refused")
+    try expect(isSecureValues(role:"AXTextField",subrole:"AXSecureTextField",protectedContent:nil),"secure subrole detected")
+    try expect(isSecureValues(role:"AXGroup",subrole:nil,protectedContent:kCFBooleanTrue),"protected content detected")
+    try expect(!isSecureValues(role:"AXTextField",subrole:nil,protectedContent:kCFBooleanFalse),"ordinary text field is not secure")
+    let fpA=computeFingerprint(values:["AXTextField" as CFString,nil,"Title" as CFString,nil,"abc" as CFString,nil,kCFBooleanTrue],actions:["AXPress"])
+    let fpB=computeFingerprint(values:["AXTextField" as CFString,nil,"Title" as CFString,nil,"abc" as CFString,nil,kCFBooleanTrue],actions:["AXPress"])
+    let fpC=computeFingerprint(values:["AXTextField" as CFString,nil,"Title" as CFString,nil,"xyz" as CFString,nil,kCFBooleanTrue],actions:["AXPress"])
+    try expect(fpA == fpB && fpA != fpC,"batched semantic fingerprint is deterministic and value-sensitive")
     let coreAssertions=passed
     let glideAssertions=try cursorGlideSelfTest();passed+=glideAssertions
     let identityAssertions=try axIdentitySelfTest();passed+=identityAssertions

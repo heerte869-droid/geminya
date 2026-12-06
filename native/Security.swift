@@ -1,9 +1,11 @@
 import Foundation
+import AppKit
 import ApplicationServices
 import Darwin
 
 func normalizedOrigin(_ input:String) -> (String,Int)? {
-    guard let url=URLComponents(string:input),let scheme=url.scheme?.lowercased(),["http","https"].contains(scheme),url.user==nil,url.password==nil,var host=url.host?.lowercased() else {return nil}
+    let candidate = input.lowercased().hasPrefix("blob:") ? String(input.dropFirst(5)) : input
+    guard let url=URLComponents(string:candidate),let scheme=url.scheme?.lowercased(),["http","https"].contains(scheme),url.user==nil,url.password==nil,var host=url.host?.lowercased() else {return nil}
     host=host.trimmingCharacters(in:CharacterSet(charactersIn:"[]"))
     while host.hasSuffix(".") {host.removeLast()}
     var address=in_addr()
@@ -22,7 +24,22 @@ func forbiddenOrigin(_ input:String,denied:[String]) -> Bool {
     }
 }
 func isBrowserBundle(_ bundle:String)->Bool {
-    ["chrome","chromium","safari","firefox","brave","edge","vivaldi","opera","arc"].contains {bundle.lowercased().contains($0)}
+    ["chrome","chromium","safari","firefox","brave","edge","vivaldi","opera","arc","orion","kagi","duckduckgo","zen","librewolf","torbrowser","sigmaos","mullvad"].contains {bundle.lowercased().contains($0)}
+}
+func isOwnAppBundleFileURL(_ raw:String,appBundleURL:URL?) -> Bool {
+    guard let parsed=URL(string:raw),parsed.isFileURL else {return false}
+    let target=parsed.resolvingSymlinksInPath().standardizedFileURL.path
+    let lower=target.lowercased()
+    if lower.contains("/.gemini/") || lower.contains("antigravity") || lower.contains("starlight") {return false}
+    if let appBundleURL {
+        let root=appBundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix=root.hasSuffix("/") ? root : root+"/"
+        if target.hasPrefix(prefix) {return true}
+    }
+    // Packaged Electron desktop apps (e.g. hot-updated desktop clients) may load
+    // their UI shell from an .asar archive under ~/Library/Application Support/.
+    let appSupport=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support").resolvingSymlinksInPath().standardizedFileURL.path+"/"
+    return target.hasPrefix(appSupport) && lower.contains(".asar/")
 }
 extension NativeEngine {
     func deniedOrigins(_ p:[String:Any]) throws -> [String] {
@@ -36,6 +53,10 @@ extension NativeEngine {
         // Browser origin uncertainty falls back to the separately secured CDP adapter.
         let browser=isBrowserBundle(bundle)
         if browser && denied.isEmpty {throw NativeError("browser_origin_unknown","Native browser observation requires trusted deniedOrigins from the host")}
+        var windowPid:pid_t=0
+        let appBundleURL:URL? = (AXUIElementGetPid(window,&windowPid) == .success && windowPid > 0)
+            ? NSRunningApplication(processIdentifier:windowPid)?.bundleURL
+            : nil
         var queue:[AXUIElement]=[window];var index=0;var documentKnown=false;var visited=AXIdentitySet()
         while index<queue.count {
             guard index<4000 else {throw NativeError("browser_origin_unknown","Cannot completely inspect window origins")}
@@ -50,7 +71,13 @@ extension NativeEngine {
                 guard let raw else {throw NativeError("browser_origin_unknown","An exposed document URL cannot be decoded")}
                 if forbiddenOrigin(raw,denied:denied) {throw NativeError("control_plane_forbidden","The Antigravity control-plane page cannot be observed or controlled")}
                 if attribute=="AXDocument" || role=="AXWebArea" {
-                    if normalizedOrigin(raw) != nil {nodeSourceKnown=true;documentKnown=true}
+                    let lower = raw.lowercased()
+                    let isHTTPOrigin = !lower.hasPrefix("blob:") && normalizedOrigin(raw) != nil
+                    let safeNativeBundleShell = !browser && (
+                        isOwnAppBundleFileURL(raw, appBundleURL: appBundleURL) ||
+                        (lower.hasPrefix("app://") && !lower.contains("localhost") && !lower.contains("127.0.0.1"))
+                    )
+                    if isHTTPOrigin || safeNativeBundleShell {nodeSourceKnown=true;documentKnown=true}
                     else if browser || role=="AXWebArea" {throw NativeError("browser_origin_unknown","Web document is not a provable HTTP(S) target; use authorized CDP")}
                 }
             }

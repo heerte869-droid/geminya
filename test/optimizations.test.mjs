@@ -177,6 +177,76 @@ test('StarlightCoordinator compacts native snapshots, resolves short ref aliases
     const autoObs = await coord.chromeObserve();
     assert.equal(bridge.connected, true);
     assert.equal(autoObs.snapshot.snapshotId, 'csnap-1');
+
+    // 7. Native batch chains fresh snapshots, enforces step cap, rejects nested batch & authority spoofing
+    const batchObs = await coord.nativeObserve({ bundleId: 'com.apple.calculator' });
+    const nativeBatchRes = await coord.nativeAction({
+      bundleId: 'com.apple.calculator',
+      snapshotId: batchObs.snapshotId,
+      action: 'batch',
+      steps: [
+        { action: 'click', elementRef: batchObs.tree.find((n) => n.desc === '1').ref },
+        { action: 'press', key: 'Return' },
+      ],
+    });
+    assert.equal(nativeBatchRes.batch.length, 2);
+    assert.ok(nativeBatchRes.snapshot?.snapshotId);
+    await assert.rejects(
+      () =>
+        coord.nativeAction({
+          bundleId: 'com.apple.calculator',
+          snapshotId: nativeBatchRes.snapshot.snapshotId,
+          action: 'batch',
+          steps: [{ action: 'batch', steps: [{ action: 'wait', amount: 10 }] }],
+        }),
+      /Invalid batch step/
+    );
+    await assert.rejects(
+      () =>
+        coord.nativeAction({
+          bundleId: 'com.apple.calculator',
+          snapshotId: nativeBatchRes.snapshot.snapshotId,
+          action: 'batch',
+          steps: Array.from({ length: 21 }, () => ({ action: 'wait', amount: 10 })),
+        }),
+      /between 1 and 20/
+    );
+    await assert.rejects(
+      () =>
+        coord.nativeAction({
+          bundleId: 'com.apple.calculator',
+          snapshotId: nativeBatchRes.snapshot.snapshotId,
+          action: 'batch',
+          steps: [{ action: 'press', key: 'Return', foregroundApproved: true }],
+        }),
+      /authority/
+    );
+    // Rejects caller self-escalation to foreground when Studio config is not foreground
+    await assert.rejects(
+      () =>
+        coord.nativeAction({
+          bundleId: 'com.apple.calculator',
+          snapshotId: nativeBatchRes.snapshot.snapshotId,
+          action: 'press',
+          key: 'Return',
+          mode: 'foreground',
+        }),
+      /Foreground mode must be enabled/
+    );
+    // Rejects elementRef on batch step >= 1 (prevents alias collision across mutations)
+    await assert.rejects(
+      () =>
+        coord.nativeAction({
+          bundleId: 'com.apple.calculator',
+          snapshotId: nativeBatchRes.snapshot.snapshotId,
+          action: 'batch',
+          steps: [
+            { action: 'wait', amount: 10 },
+            { action: 'click', elementRef: 'n1' },
+          ],
+        }),
+      /cannot reuse elementRef/
+    );
   } finally {
     await coord.dispose();
     await fs.rm(dataDir, { recursive: true, force: true });

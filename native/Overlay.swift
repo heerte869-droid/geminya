@@ -1012,6 +1012,17 @@ final class WhaleOverlay {
     private var workspaceObservers:[NSObjectProtocol]=[]
     private var screenObserver:NSObjectProtocol?
     private var lastCheck="not-presented"
+    private var fadingOut=false
+    private func setPanelAlphaImmediate(_ value:CGFloat) {
+        if fadingOut {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration=0
+                self.panel.animator().alphaValue=value
+            }
+            fadingOut=false
+        }
+        panel.alphaValue=value
+    }
     var diagnostics:[String:Any] {["visible":panel.isVisible && panel.alphaValue>0,"size":size,"presentedSize":lastPresentedExtent,"phase":whale.phase,"lastCheck":lastCheck,"motionEngine":"core-animation","moving":layerMotion != nil]}
     init() {
         panel=CursorPanel(contentRect:NSRect(x:0,y:0,width:28,height:28),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -1235,7 +1246,7 @@ final class WhaleOverlay {
             panel.level = .floating
             setDrawing(size:canvas.size,origin:CGPoint(x:drawing.minX-canvas.minX,y:canvas.maxY-drawing.maxY),extent:drawing.width)
             if panel.frame.origin != position {panel.setFrameOrigin(position)}
-            panel.alphaValue=1
+            setPanelAlphaImmediate(1)
             if !panel.isVisible {panel.orderFrontRegardless()}
             whale.presentationVisible=panel.isVisible
             lastPresentedPoint=panel.isVisible ? point : nil
@@ -1318,7 +1329,7 @@ final class WhaleOverlay {
         guard lifecycle.acceptsHide(token) else {return}
         guard target.stillAllowed() else {hide();return}
         if verified {
-            panel.alphaValue=1
+            setPanelAlphaImmediate(1)
             guard lifecycle.acceptsHide(token) else {return}
             guard target.stillAllowed() else {hide();return}
             lastCheck="verified-visible-region"
@@ -1358,7 +1369,12 @@ final class WhaleOverlay {
         let frame=NSRect(origin:origin,size:NSSize(width:extent,height:extent))
         if whale.frame != frame {whale.frame=frame}
     }
+    func currentPoint(forWindow windowID:CGWindowID)->CGPoint? {
+        guard let target,target.windowID==windowID,panel.isVisible,panel.alphaValue>0 else {return nil}
+        return presentedPoint() ?? lastPresentedPoint
+    }
     func show(point:CGPoint,state:String,actionID:UUID,pid:pid_t,bundle:String,processStart:ProcessStartIdentity?,windowID:CGWindowID,frame:CGRect,hitBelongsToWindow:@escaping (CGPoint)->Bool,stillAllowed:@escaping ()->Bool,animated:Bool=true) {
+        let wasGliding = layerMotion != nil || pendingGlide != nil
         let previous:CursorPose?
         if mode != "hidden",
            let old=target,old.pid==pid,old.bundle==bundle,old.processStart==processStart,old.windowID==windowID,
@@ -1369,6 +1385,7 @@ final class WhaleOverlay {
             // Retarget the already visible panel synchronously, without a
             // hide/order cycle. The new point is validated before positioning.
             stopGlide();lifecycle.clear();hideWork?.cancel();hideWork=nil;target=nil
+            setPanelAlphaImmediate(1)
         } else {hide()}
         guard mode != "hidden" else {hide();lastCheck="mode-hidden";return}
         guard let processStart else {hide();lastCheck="process-identity-unavailable";return}
@@ -1379,7 +1396,10 @@ final class WhaleOverlay {
         guard stillAllowed() else {hide();lastCheck="cancelled";return}
         lifecycle.begin(.action(actionID))
         target=Target(pid:pid,bundle:bundle,processStart:processStart,windowID:windowID,frame:frame,panelFrame:bounds,originalPoint:point,hitBelongsToWindow:hitBelongsToWindow,stillAllowed:stillAllowed)
-        if animated,!configuration.reducedMotion,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let previous {startGlide(from:previous,to:point,endExtent:drawing.width)}
+        // Only treat as already-in-place when stationary (!wasGliding) and strictly inside
+        // awaitArrival's 1.2pt tolerance (<= 1.0pt). Always call refresh() to verify occlusion.
+        let alreadyInPlace = !wasGliding && (previous.map { hypot($0.point.x - point.x, $0.point.y - point.y) <= 1.0 && abs($0.extent - drawing.width) <= 0.75 } ?? false)
+        if !alreadyInPlace,animated,!configuration.reducedMotion,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let previous {startGlide(from:previous,to:point,endExtent:drawing.width)}
         whale.phase=state;refresh()
     }
     func cancelArrival(actionID:UUID) {
@@ -1446,7 +1466,7 @@ final class WhaleOverlay {
             try validate()
             panel.setFrameOrigin(NSPoint(x:frame.midX,y:frame.midY))
             try validate()
-            panel.alphaValue=1;lastCheck="appearance-preview"
+            setPanelAlphaImmediate(1);lastCheck="appearance-preview"
             panel.orderFrontRegardless()
             whale.presentationVisible=panel.isVisible
             try validate()
@@ -1462,7 +1482,21 @@ final class WhaleOverlay {
     private func scheduleHide(after seconds:Double) {
         hideWork?.cancel()
         guard let token=lifecycle.current else {return}
-        let work=DispatchWorkItem { [weak self] in guard let self,self.lifecycle.acceptsHide(token) else {return};self.hide() }
+        let work=DispatchWorkItem { [weak self] in
+            guard let self,self.lifecycle.acceptsHide(token) else {return}
+            if self.configuration.reducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !self.panel.isVisible {
+                self.hide(); return
+            }
+            self.fadingOut=true
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.18
+                self.panel.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                guard let self, self.lifecycle.acceptsHide(token) else { return }
+                self.fadingOut=false
+                self.hide()
+            })
+        }
         hideWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+seconds,execute:work)
     }
     func settle(actionID:UUID) {
@@ -1477,7 +1511,7 @@ final class WhaleOverlay {
             scheduleHide:{self.scheduleHide(after:$0)})
     }
     func paused() {whale.phase="paused";hide()}
-    func hide() {stopGlide();lastPresentedPoint=nil;lastPresentedExtent=0;lifecycle.clear();hideWork?.cancel();hideWork=nil;panel.alphaValue=0;panel.orderOut(nil);whale.presentationVisible=false;target=nil;lastCheck="hidden"}
+    func hide() {stopGlide();lastPresentedPoint=nil;lastPresentedExtent=0;lifecycle.clear();hideWork?.cancel();hideWork=nil;setPanelAlphaImmediate(0);panel.orderOut(nil);whale.presentationVisible=false;target=nil;lastCheck="hidden"}
     deinit {
         timer?.invalidate()
         for observer in workspaceObservers {NSWorkspace.shared.notificationCenter.removeObserver(observer)}
