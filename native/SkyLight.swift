@@ -67,9 +67,10 @@ final class SkyLightBridge {
 extension NativeEngine {
     func backgroundPreflight(_ s:SnapshotRecord,_ t:WindowTarget,keyboard:Bool,verifyRawFocus:Bool=true,generation:UInt64) throws {
         try privateInput.require(s.bundle,keyboard:keyboard)
-        // When target app is in background, allow human typing/mousing in other apps
-        // while keeping global Escape + clicks inside target window as instant stops.
-        try state.beginRawInput(generation,backgroundFrame:t.app.isActive ? nil : s.frame)
+        // SkyLight delivers targeted PID/window events without moving the physical cursor:
+        // global Escape or a physical click inside the target window interrupts immediately,
+        // while passive trackpad hover/movement does not falsely abort targeted automation.
+        try state.beginRawInput(generation,backgroundFrame:s.frame)
         guard CGPreflightListenEventAccess() else {throw NativeError("permission_denied","Targeted raw input requires Input Monitoring for human-input cancellation")}
         let monitoring=DispatchQueue.main.sync {()->Bool in
             if eventMonitor == nil {eventMonitor=WhaleEvents(state:state,onPause:{[weak self] in self?.pausedNotification?()})}
@@ -111,10 +112,9 @@ extension NativeEngine {
         if let cursor,let after=CGEvent(source:nil)?.location {
             let targetPt=event.location
             let warpedToTarget = hypot(after.x-targetPt.x,after.y-targetPt.y)<=2.0 && hypot(cursor.x-targetPt.x,cursor.y-targetPt.y)>10.0
-            let unexpectedForegroundMove = t.app.isActive && (abs(cursor.x-after.x)>0.5 || abs(cursor.y-after.y)>0.5)
-            if warpedToTarget || unexpectedForegroundMove {
+            if warpedToTarget {
                 state.pause();state.releaseOwnInputs();pausedNotification?()
-                throw NativeError("cursor_changed","Cursor changed during targeted dispatch; control paused without restoring user cursor")
+                throw NativeError("cursor_changed","Cursor warped to target during targeted dispatch; control paused without restoring user cursor")
             }
         }
     }
