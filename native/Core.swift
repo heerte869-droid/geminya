@@ -639,7 +639,8 @@ final class NativeEngine: @unchecked Sendable {
         let snapshotID=UUID().uuidString
         let filterRole=p["role"] as? String
         if let role=filterRole, !["AXTextField","AXTextArea","AXComboBox","AXButton","AXLink"].contains(role){throw NativeError("invalid_params","Unsupported role filter")}
-        let traversalLimit=filterRole == nil ? maxNodes : 1500
+        let traversalLimit=filterRole == nil ? min(3200, max(maxNodes * 3, 1800)) : 2000
+        let containerRoles:Set<String>=["AXGroup","AXScrollArea","AXSplitGroup","AXGenericElement","AXLayoutArea","AXSection"]
         var elements:[String:ElementRecord]=[:]; var tree:[[String:Any]]=[]; var secure=false; var truncated=false; var complete=true
         var queue:[(AXUIElement,Int,[Int])]=[(t.element,0,[])]
         var visited=AXIdentitySet(); var cursor=0
@@ -665,8 +666,16 @@ final class NativeEngine: @unchecked Sendable {
             // Tier 2: only read sensitive text/value/children attributes AFTER proving !secret.
             let tier2 = secret ? nil : axBatch(e,observeTier2Attrs)
             if filterRole == nil || role == filterRole {
-            let frame=tier1 != nil ? axFrameFrom(tier1![3].value,tier1![4].value) : axFrame(e)
+            let titleStr = secret ? nil : (tier2 != nil ? tier2![1].value as? String : axString(e,kAXTitleAttribute,limit:512))
+            let descStr = secret ? nil : (tier2 != nil ? tier2![2].value as? String : axString(e,kAXDescriptionAttribute,limit:512))
+            let valStr = secret ? nil : (tier2 != nil ? tier2![3].value as? String : axString(e,kAXValueAttribute))
             let actions=secret ? [] : axActions(e)
+            let meaningfulActions = actions.filter { $0 != "AXShowMenu" && $0 != "AXScrollToVisible" }
+            let isEmptyContainer = !secret && filterRole == nil && containerRoles.contains(role) &&
+                (titleStr?.isEmpty ?? true) && (descStr?.isEmpty ?? true) && (valStr?.isEmpty ?? true) &&
+                meaningfulActions.isEmpty
+            if !isEmptyContainer {
+            let frame=tier1 != nil ? axFrameFrom(tier1![3].value,tier1![4].value) : axFrame(e)
             let enabledCF = tier1 != nil ? tier1![5].value : ax(e,kAXEnabledAttribute)
             let fp:Int
             if secret { fp=0 }
@@ -684,9 +693,9 @@ final class NativeEngine: @unchecked Sendable {
             }
             if let frame { row["frame"]=rectJSON(CGRect(x:frame.minX-t.frame.minX,y:frame.minY-t.frame.minY,width:frame.width,height:frame.height)) }
             if !secret {
-                if let title=(tier2 != nil ? tier2![1].value as? String : axString(e,kAXTitleAttribute,limit:512)) { row["title"]=String(title.prefix(512)) }
-                if let desc=(tier2 != nil ? tier2![2].value as? String : axString(e,kAXDescriptionAttribute,limit:512)) { row["description"]=String(desc.prefix(512)) }
-                if let value=(tier2 != nil ? tier2![3].value as? String : axString(e,kAXValueAttribute)) { row["value"]=String(value.prefix(4096)) }
+                if let title=titleStr, !title.isEmpty { row["title"]=String(title.prefix(512)) }
+                if let desc=descStr, !desc.isEmpty { row["description"]=String(desc.prefix(512)) }
+                if let value=valStr, !value.isEmpty { row["value"]=String(value.prefix(4096)) }
                 if ["AXTextField","AXComboBox","AXTextArea"].contains(role) {
                     if let hint=axString(e,"AXPlaceholderValue",limit:240), !hint.isEmpty {row["placeholder"]=hint}
                     var writable=DarwinBoolean(false)
@@ -694,6 +703,7 @@ final class NativeEngine: @unchecked Sendable {
                 }
             }
             tree.append(row)
+            }
             }
             if secret { continue }
             let childrenVal:CFTypeRef?
@@ -708,8 +718,18 @@ final class NativeEngine: @unchecked Sendable {
             if !isBenignAXError(result) { complete=false }
             if let list=childrenVal as? [AXUIElement],!list.isEmpty {
                 if depth>=maxDepth { truncated=true; continue }
-                for (i,child) in list.prefix(traversalLimit+1).enumerated() { queue.append((child,depth+1,path+[i])) }
-                if list.count>traversalLimit+1 { truncated=true }
+                var indexed:[(Int,AXUIElement)] = Array(list.enumerated())
+                // Virtualized NSOutlineView/NSTableView (e.g. NSOpenPanel) can expose hundreds
+                // of off-screen AXRows; prefer AXVisibleRows while preserving original
+                // kAXChildrenAttribute indices so revalidate(path) always resolves exact identity.
+                if (role == "AXOutline" || role == "AXTable"),
+                   let vis = ax(e,kAXVisibleRowsAttribute) as? [AXUIElement], !vis.isEmpty {
+                    indexed = indexed.filter { _, ch in
+                        vis.contains { CFEqual($0,ch) } || axString(ch,kAXRoleAttribute) != "AXRow"
+                    }
+                }
+                for (origIdx,child) in indexed.prefix(traversalLimit+1) { queue.append((child,depth+1,path+[origIdx])) }
+                if indexed.count>traversalLimit+1 { truncated=true }
             }
         }
         guard processStartIdentity(for:t.app)==processIdentity else {throw NativeError("stale_snapshot","Target process changed during observation")}

@@ -193,31 +193,64 @@ extension NativeEngine {
                AXUIElementIsAttributeSettable(rowEl,kAXSelectedAttribute as CFString,&rowSettable) == .success,
                rowSettable.boolValue {
                 if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
+                // Locate enclosing AXOutline/AXTable and AXSheet once so we can both
+                // notify NSOutlineView's selection delegate (AXSelectedRows) and confirm sheets.
+                var ancestor:AXUIElement? = rowEl
+                var tableEl:AXUIElement? = nil
+                var sheetEl:AXUIElement? = nil
+                for _ in 0..<14 {
+                    guard let cur = ancestor else { break }
+                    let r = axString(cur,kAXRoleAttribute)
+                    if tableEl == nil && (r == "AXOutline" || r == "AXTable") { tableEl = cur }
+                    if r == "AXSheet" { sheetEl = cur; break }
+                    if let p = ax(cur,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
+                        ancestor = (p as! AXUIElement)
+                    } else { break }
+                }
                 try state.dispatch(generation) {
-                    guard AXUIElementSetAttributeValue(rowEl,kAXSelectedAttribute as CFString,kCFBooleanTrue) == .success else {
+                    var selectedAny = false
+                    if let tbl = tableEl {
+                        var rowsSettable = DarwinBoolean(false)
+                        if AXUIElementIsAttributeSettable(tbl,kAXSelectedRowsAttribute as CFString,&rowsSettable) == .success,
+                           rowsSettable.boolValue,
+                           AXUIElementSetAttributeValue(tbl,kAXSelectedRowsAttribute as CFString,[rowEl] as CFArray) == .success {
+                            selectedAny = true
+                        }
+                    }
+                    if AXUIElementSetAttributeValue(rowEl,kAXSelectedAttribute as CFString,kCFBooleanTrue) == .success {
+                        selectedAny = true
+                    }
+                    guard selectedAny else {
                         throw NativeError("delivery_failed","AXRow selection rejected")
                     }
                 }
-                verified = (ax(rowEl,kAXSelectedAttribute) as? Bool == true)
-                verification = verified ? "AXRow selected via kAXSelectedAttribute." : "AXRow selection requested."
+                let rowNowSelected = (ax(rowEl,kAXSelectedAttribute) as? Bool == true)
+                let tableHasRow:Bool = {
+                    guard let tbl = tableEl, let list = ax(tbl,kAXSelectedRowsAttribute) as? [AXUIElement] else { return false }
+                    return list.contains { CFEqual($0,rowEl) }
+                }()
+                verified = rowNowSelected || tableHasRow
+                verification = verified ? "AXRow selected via AXSelectedRows/kAXSelectedAttribute." : "AXRow selection requested."
                 route = "accessibility"
-                if count == 2 {
+                if count == 2, let sheet = sheetEl {
                     // Double-clicking a row inside an NSOpenPanel AXSheet atomically confirms
-                    // via the sheet's AXDefaultButton (e.g. "打开" / "Open") without a second turn.
-                    var ancestor:AXUIElement? = rowEl
-                    var sheetEl:AXUIElement? = nil
-                    for _ in 0..<12 {
-                        guard let cur = ancestor else { break }
-                        if axString(cur,kAXRoleAttribute) == "AXSheet" { sheetEl = cur; break }
-                        if let p = ax(cur,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
-                            ancestor = (p as! AXUIElement)
-                        } else { break }
+                    // via the sheet's AXDefaultButton or matching confirm button ("打开"/"Open"/etc.).
+                    let confirmTitles = Set(["打开","Open","选择","Choose","上传","Upload","存储","Save","好","OK"])
+                    var confirmBtn:AXUIElement? = nil
+                    if let defObj = ax(sheet,kAXDefaultButtonAttribute), CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+                        confirmBtn = (defObj as! AXUIElement)
+                    } else {
+                        let sheetFrame = axFrame(sheet)
+                        for rec in s.elements.values where rec.role == kAXButtonRole {
+                            guard let title = axString(rec.element,kAXTitleAttribute,limit:64),
+                                  confirmTitles.contains(title) else { continue }
+                            if let sf = sheetFrame, let bf = rec.frame, !sf.intersects(bf) { continue }
+                            confirmBtn = rec.element
+                            break
+                        }
                     }
-                    if let sheet = sheetEl,
-                       let defObj = ax(sheet,kAXDefaultButtonAttribute),
-                       CFGetTypeID(defObj) == AXUIElementGetTypeID() {
-                        let defBtn = defObj as! AXUIElement
-                        for _ in 0..<10 {
+                    if let defBtn = confirmBtn {
+                        for _ in 0..<16 {
                             if ax(defBtn,kAXEnabledAttribute) as? Bool != false { break }
                             Thread.sleep(forTimeInterval:0.025)
                         }
@@ -225,7 +258,10 @@ extension NativeEngine {
                             try state.dispatch(generation) {
                                 _ = AXUIElementPerformAction(defBtn,kAXPressAction as CFString)
                             }
-                            verification = "AXRow selected and sheet default button pressed."
+                            verified = true
+                            verification = "AXRow selected and sheet confirm button pressed."
+                        } else {
+                            verification = "AXRow selected, but sheet confirm button remained disabled."
                         }
                     }
                 }
