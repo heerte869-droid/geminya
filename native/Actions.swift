@@ -470,14 +470,16 @@ final class WhaleEvents {
             guard let raw else {return Unmanaged.passUnretained(event)}
             let monitor=Unmanaged<WhaleEvents>.fromOpaque(raw).takeUnretainedValue()
             let disabled=type == .tapDisabledByTimeout || type == .tapDisabledByUserInput
+            if disabled,let t=monitor.tap {CGEvent.tapEnable(tap:t,enable:true)}
             let escape=type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode)==53
             let isClick=type == .leftMouseDown || type == .rightMouseDown
             if disabled || event.getIntegerValueField(.eventSourceUserData) != WhaleEvents.tag {
-                if let ticket=monitor.state.interruptionTicket(isEscape:escape,force:disabled,isClick:isClick,location:event.location) {
+                if let ticket=monitor.state.interruptionTicket(isEscape:escape,force:disabled,isClick:isClick,location:event.location,liveTap:true) {
+                    let shouldMarkUserStop = !disabled
                     // Never block the system event-tap thread on AX dispatch or
                     // cleanup. A later explicit resume invalidates an old ticket.
                     monitor.cancellation.async { [weak monitor] in
-                        guard let monitor,monitor.state.interruptIfCurrent(ticket) else {return}
+                        guard let monitor,monitor.state.interruptIfCurrent(ticket,userStop:shouldMarkUserStop) else {return}
                         monitor.state.releaseOwnInputs();monitor.onPause()
                     }
                 }

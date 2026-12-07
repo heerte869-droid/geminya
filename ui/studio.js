@@ -147,11 +147,13 @@ function renderState(next) {
   state = next;
   const cfg = state.config || {};
 
+  const isPaused = Boolean(state.paused || cfg.paused || state.native?.userStopped);
+
   // Hero status pill
   const heroPill = el('heroPill');
   const heroPillText = el('heroPillText');
   heroPill.className = 'pill';
-  if (cfg.paused) {
+  if (isPaused) {
     heroPill.classList.add('danger');
     heroPillText.textContent = '已暂停';
   } else if (state.chromeExtension?.sharedConnected) {
@@ -167,7 +169,7 @@ function renderState(next) {
 
   // Pause/Resume button
   const togglePauseBtn = el('togglePauseBtn');
-  if (cfg.paused) {
+  if (isPaused) {
     togglePauseBtn.textContent = '恢复操作';
     togglePauseBtn.className = 'btn primary';
   } else {
@@ -414,7 +416,7 @@ function wireUI() {
 
   // Pause/Resume
   el('togglePauseBtn').addEventListener('click', async () => {
-    const isPaused = state?.config?.paused === true;
+    const isPaused = Boolean(state?.paused || state?.config?.paused || state?.native?.userStopped);
     const res = await callUiTool(isPaused ? 'ui_resume' : 'ui_pause', {});
     if (res?.status) renderState(res.status);
   });

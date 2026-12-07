@@ -69,7 +69,8 @@ final class WhaleView:NSView {
         if (oldValue=="waiting") != (phase=="waiting") {synchronizeMotion()}
     }}
     var reducedMotion=false {didSet {if oldValue != reducedMotion {synchronizeMotion()}}}
-    var presentationVisible=false {didSet {if oldValue != presentationVisible {synchronizeMotion()}}}
+    var onVisibilityChange:((Bool)->Void)?
+    var presentationVisible=false {didSet {if oldValue != presentationVisible {synchronizeMotion();onVisibilityChange?(presentationVisible)}}}
     private let bitmap=CALayer(),waitingRing=CAShapeLayer(),spinner=CAShapeLayer(),clickRing=CAShapeLayer()
     private var loadedArtwork:(variant:CursorVariant,pixels:Int)?
     private var motionObserver:NSObjectProtocol?
@@ -1024,6 +1025,10 @@ final class WhaleOverlay {
         panel.alphaValue=value
     }
     var diagnostics:[String:Any] {["visible":panel.isVisible && panel.alphaValue>0,"size":size,"presentedSize":lastPresentedExtent,"phase":whale.phase,"lastCheck":lastCheck,"motionEngine":"core-animation","moving":layerMotion != nil]}
+    var onVisibilityChange:((Bool)->Void)? {
+        get { whale.onVisibilityChange }
+        set { whale.onVisibilityChange = newValue }
+    }
     init() {
         panel=CursorPanel(contentRect:NSRect(x:0,y:0,width:28,height:28),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.isOpaque=false;panel.alphaValue=0;panel.backgroundColor = .clear;panel.hasShadow=false;panel.ignoresMouseEvents=true;panel.hidesOnDeactivate=false

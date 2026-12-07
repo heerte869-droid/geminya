@@ -30,8 +30,10 @@ AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
 application.setActivationPolicy(.accessory)
 let engine=NativeEngine()
 let work=DispatchQueue(label:"local.antigravity.starlight-cursor.serial",qos:.userInitiated)
-engine.overlay=WhaleOverlay()
-engine.pausedNotification={emit(["event":"paused","data":["paused":true,"generation":engine.state.generation,"reason":"human_input_or_native_safety_stop"]]);DispatchQueue.main.async{engine.overlay?.paused()}}
+let overlayInstance=WhaleOverlay()
+overlayInstance.onVisibilityChange={visible in engine.state.setOverlayVisible(visible)}
+engine.overlay=overlayInstance
+engine.pausedNotification={emit(["event":"paused","data":["paused":true,"userStopped":engine.state.isUserStopped,"generation":engine.state.generation,"reason":"human_input_or_native_safety_stop"]]);DispatchQueue.main.async{engine.overlay?.paused()}}
 // Environment changes invalidate old work immediately. Only a new request can
 // start a new generation, after the system confirms the current console session.
 final class SessionAvailability: @unchecked Sendable {
@@ -92,6 +94,9 @@ func process(_ request:[String:Any]) {
     }
     let admittedGeneration=engine.state.generation
     work.async {
+        let trackedOp=["apps.list","apps.find","windows.list","observe","app.open","action","overlay.preview","overlay.browserActivity"].contains(method)
+        if trackedOp {engine.state.beginOperation()}
+        defer {if trackedOp {engine.state.endOperation()}}
         let dispatchAtStart=engine.state.dispatchCount
         do {
             var result:[String:Any]

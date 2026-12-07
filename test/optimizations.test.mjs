@@ -15,8 +15,17 @@ class MockNativeClient extends EventEmitter {
     this.connected = true;
   }
 
+  userStopped = false;
+
   async request(method, params = {}) {
     this.calls.push({ method, params });
+    if (method === 'status') {
+      return { paused: this.userStopped, userStopped: this.userStopped, permissions: {} };
+    }
+    if (method === 'resume') {
+      this.userStopped = false;
+      return { paused: false };
+    }
     if (method === 'session.start') return { paused: false };
     if (method === 'overlay.configure') return params;
     if (method === 'observe') {
@@ -250,6 +259,19 @@ test('StarlightCoordinator compacts native snapshots, resolves short ref aliases
           }),
         /cannot reuse elementRef/
       );
+      // Native userStopped syncs immediately to Coordinator config + status (no split-brain UI)
+      native.userStopped = true;
+      native.emit('paused', { paused: true, userStopped: true });
+      await new Promise((r) => setTimeout(r, 25));
+      const pausedStatus = await coord.status({ probeNative: true });
+      assert.equal(pausedStatus.paused, true);
+      assert.equal(pausedStatus.config.paused, true);
+      assert.equal(pausedStatus.native.userStopped, true);
+
+      const resumed = await coord.uiResume();
+      assert.equal(resumed.paused, false);
+      assert.equal(resumed.status.paused, false);
+      assert.ok(native.calls.some((c) => c.method === 'resume' && c.params?.userInitiated === true));
     }
   } finally {
     await coord.dispose();

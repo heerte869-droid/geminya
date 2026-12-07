@@ -66,9 +66,20 @@ final class SafetyState: @unchecked Sendable {
     private var inputScopeGeneration:UInt64=0
     private var rawInputGeneration:UInt64?
     private var backgroundTargetFrame:CGRect?
+    private var activeOperations:Int=0
+    private var overlayVisible:Bool=false
     // Called with the safety lock held; the event tap reads only this short lock.
     private func resetInputScope() {
         inputScopeLock.lock();inputScopeGeneration=_generation;rawInputGeneration=nil;backgroundTargetFrame=nil;inputScopeLock.unlock()
+    }
+    func beginOperation() {
+        inputScopeLock.lock();activeOperations+=1;inputScopeLock.unlock()
+    }
+    func endOperation() {
+        inputScopeLock.lock();activeOperations=max(0,activeOperations-1);inputScopeLock.unlock()
+    }
+    func setOverlayVisible(_ visible:Bool) {
+        inputScopeLock.lock();overlayVisible=visible;inputScopeLock.unlock()
     }
     func beginRawInput(_ expected:UInt64,backgroundFrame:CGRect?=nil) throws {
         lock.lock();defer{lock.unlock()}
@@ -79,9 +90,19 @@ final class SafetyState: @unchecked Sendable {
         inputScopeLock.lock();defer{inputScopeLock.unlock()}
         if rawInputGeneration==expected {rawInputGeneration=nil;backgroundTargetFrame=nil}
     }
-    func interruptionTicket(isEscape:Bool,force:Bool=false,isClick:Bool=false,location:CGPoint?=nil)->UInt64? {
+    func interruptionTicket(isEscape:Bool,force:Bool=false,isClick:Bool=false,location:CGPoint?=nil,liveTap:Bool=false)->UInt64? {
         inputScopeLock.lock();defer{inputScopeLock.unlock()}
-        if isEscape || force { return inputScopeGeneration }
+        if liveTap {
+            if force {
+                return rawInputGeneration==inputScopeGeneration ? inputScopeGeneration : nil
+            }
+            if isEscape {
+                let active = activeOperations > 0 || rawInputGeneration == inputScopeGeneration || overlayVisible
+                return active ? inputScopeGeneration : nil
+            }
+        } else if isEscape || force {
+            return inputScopeGeneration
+        }
         guard rawInputGeneration==inputScopeGeneration else { return nil }
         if let bgFrame=backgroundTargetFrame {
             // In background SkyLight mode, let the human freely type and move the mouse
@@ -93,10 +114,11 @@ final class SafetyState: @unchecked Sendable {
         return inputScopeGeneration
     }
     func shouldInterruptHumanInput(isEscape:Bool)->Bool {interruptionTicket(isEscape:isEscape) != nil}
-    func interruptIfCurrent(_ expected:UInt64)->Bool {
+    func interruptIfCurrent(_ expected:UInt64,userStop:Bool=true)->Bool {
         lock.lock();defer{lock.unlock()}
         guard expected==_generation else {return false}
-        userStopped=true;_paused=true;_generation &+= 1;resetInputScope();return true
+        if userStop {userStopped=true}
+        _paused=true;_generation &+= 1;resetInputScope();return true
     }
     private var releases: [String: () -> Void] = [:]
     func removeRelease(_ token:String) {lock.lock();releases.removeValue(forKey:token);lock.unlock()}
@@ -113,6 +135,7 @@ final class SafetyState: @unchecked Sendable {
         try body();releases.removeValue(forKey:token)
     }
     var paused: Bool { lock.lock(); defer { lock.unlock() }; return _paused }
+    var isUserStopped: Bool { lock.lock(); defer { lock.unlock() }; return userStopped }
     var generation: UInt64 { lock.lock(); defer { lock.unlock() }; return _generation }
     func check(_ generation: UInt64) throws {
         lock.lock(); defer { lock.unlock() }
@@ -429,7 +452,7 @@ final class NativeEngine: @unchecked Sendable {
     }
     func status() -> [String:Any] {
         let display: [String:Any] = Thread.isMainThread ? (overlay?.diagnostics ?? [:]) : DispatchQueue.main.sync {overlay?.diagnostics ?? [:]}
-        return ["protocol":1,"version":"1.0.0","product":"starlight-cursor","permissions":permissions(),"paused":state.paused,"generation":state.generation,
+        return ["protocol":1,"version":"1.0.0","product":"starlight-cursor","permissions":permissions(),"paused":state.paused,"userStopped":state.isUserStopped,"generation":state.generation,
          "privateInput":privateInput.info(),"overlayDiagnostics":display,
          "cursor":CursorCapability.descriptor,
          "capabilities":["accessibility":true,"windowCapture":true,"ocr":true,"unicode":true,"overlay":true,"foregroundInput":true,"strictBackground":"AX-first; optional PID/window SkyLight","privateSkyLight":privateInput.available,"recordReplay":false,"remoteControl":false],
@@ -846,6 +869,21 @@ func inputInterruptionSelfTest() throws -> Int {
     try expect(state.interruptionTicket(isEscape:false,isClick:true,location:CGPoint(x:400,y:300)) != nil,"physical click inside target background window interrupts immediately")
     try expect(state.interruptionTicket(isEscape:true) != nil,"Escape always interrupts background SkyLight")
     state.endRawInput(bgGen)
+    // Live event-tap gating: idle human Escape or OS secure-input tap reset must never lock out standby helper
+    try expect(state.interruptionTicket(isEscape:true,liveTap:true) == nil,"idle Escape in unrelated app does not brick standby helper")
+    try expect(state.interruptionTicket(isEscape:false,force:true,liveTap:true) == nil,"idle tapDisabledByUserInput does not brick standby helper")
+    state.beginOperation()
+    try expect(state.interruptionTicket(isEscape:true,liveTap:true) != nil,"Escape during active operation immediately interrupts")
+    state.endOperation()
+    state.setOverlayVisible(true)
+    try expect(state.interruptionTicket(isEscape:true,liveTap:true) != nil,"Escape while cursor overlay is visible immediately interrupts")
+    state.setOverlayVisible(false)
+    let rawGen=state.generation
+    try state.beginRawInput(rawGen,backgroundFrame:bgRect)
+    let forceTicket=state.interruptionTicket(isEscape:false,force:true,liveTap:true)!
+    try expect(state.interruptIfCurrent(forceTicket,userStop:false) && state.paused && !state.isUserStopped,"system tap disable pauses raw input safely without latching userStopped")
+    try state.resume(automatic:true)
+    try expect(!state.paused,"automatic session start recovers after transient system tap disable")
     return passed
 }
 // Pure non-GUI self tests: no AX queries, TCC prompts, capture, or synthesized input.
