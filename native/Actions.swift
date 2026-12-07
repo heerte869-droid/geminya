@@ -170,7 +170,38 @@ extension NativeEngine {
                 (explicitCoords && !isNativeButton) ||
                 (e != nil && [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(e!.role))
             )
-            if !preferPointer,let element=semanticTarget,count==1,button=="left",axActions(element).contains(kAXPressAction) {
+            // Native NSOutlineView / NSTableView rows (including remote XPC NSOpenPanel file sheets)
+            // live in a separate XPC view service and select cleanly via kAXSelectedAttribute.
+            let candidateRow:AXUIElement? = {
+                for cand in [e?.element, semanticTarget].compactMap({ $0 }) {
+                    let r = axString(cand,kAXRoleAttribute)
+                    if r == "AXRow" { return cand }
+                    if (r == "AXCell" || r == kAXTextFieldRole || r == kAXStaticTextRole),
+                       let p1 = ax(cand,kAXParentAttribute), CFGetTypeID(p1) == AXUIElementGetTypeID() {
+                        let p1El = p1 as! AXUIElement
+                        if axString(p1El,kAXRoleAttribute) == "AXRow" { return p1El }
+                        if let p2 = ax(p1El,kAXParentAttribute), CFGetTypeID(p2) == AXUIElementGetTypeID(),
+                           axString(p2 as! AXUIElement,kAXRoleAttribute) == "AXRow" {
+                            return (p2 as! AXUIElement)
+                        }
+                    }
+                }
+                return nil
+            }()
+            var rowSettable = DarwinBoolean(false)
+            if let rowEl = candidateRow, button == "left",
+               AXUIElementIsAttributeSettable(rowEl,kAXSelectedAttribute as CFString,&rowSettable) == .success,
+               rowSettable.boolValue {
+                if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
+                try state.dispatch(generation) {
+                    guard AXUIElementSetAttributeValue(rowEl,kAXSelectedAttribute as CFString,kCFBooleanTrue) == .success else {
+                        throw NativeError("delivery_failed","AXRow selection rejected")
+                    }
+                }
+                verified = (ax(rowEl,kAXSelectedAttribute) as? Bool == true)
+                verification = verified ? "AXRow selected via kAXSelectedAttribute." : "AXRow selection requested."
+                route = "accessibility"
+            } else if !preferPointer,let element=semanticTarget,count==1,button=="left",axActions(element).contains(kAXPressAction) {
                 if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
                 try state.dispatch(generation) { guard AXUIElementPerformAction(element,kAXPressAction as CFString) == .success else { throw NativeError("delivery_failed","AXPress was rejected") } }
                 verification="AXPress accepted; action effect is not inferred from the transport response."
