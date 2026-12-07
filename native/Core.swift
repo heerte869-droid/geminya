@@ -606,7 +606,7 @@ final class NativeEngine: @unchecked Sendable {
     }
     func revalidate(_ s:SnapshotRecord, element:ElementRecord?=nil) throws -> WindowTarget {
         try state.check(s.generation)
-        guard millis()-s.at<=45000 else { throw NativeError("stale_snapshot","Snapshot expired") }
+        guard millis()-s.at<=120000 else { throw NativeError("stale_snapshot","Snapshot expired") }
         let t=try target(s.bundle,s.windowID)
         guard t.app.processIdentifier==s.pid,processStartIdentity(for:t.app)==s.processStart,CFEqual(t.element,s.window),sameRect(t.frame,s.frame) else { throw NativeError("stale_snapshot","Target process, window identity, or geometry changed") }
         try assertControlPlane(t.element,bundle:s.bundle,denied:s.deniedOrigins)
