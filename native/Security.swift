@@ -57,12 +57,15 @@ extension NativeEngine {
         let appBundleURL:URL? = (AXUIElementGetPid(window,&windowPid) == .success && windowPid > 0)
             ? NSRunningApplication(processIdentifier:windowPid)?.bundleURL
             : nil
-        var queue:[AXUIElement]=[window];var index=0;var documentKnown=false;var visited=AXIdentitySet()
+        var queue:[(AXUIElement,Bool)]=[(window,false)];var index=0;var documentKnown=false;var visited=AXIdentitySet()
         while index<queue.count {
             guard index<4000 else {throw NativeError("browser_origin_unknown","Cannot completely inspect window origins")}
-            let element=queue[index];index+=1
+            let (element,inSheet)=queue[index];index+=1
             guard visited.insert(element) else {continue}
-            guard let role=axString(element,kAXRoleAttribute) else {throw NativeError("browser_origin_unknown","An AX node has no inspectable role")}
+            guard let role=axString(element,kAXRoleAttribute) else {
+                if inSheet {continue}
+                throw NativeError("browser_origin_unknown","An AX node has no inspectable role")
+            }
             var nodeSourceKnown=false
             for attribute in ["AXURL","AXDocument"] {
                 guard let value=ax(element,attribute) else {continue}
@@ -83,11 +86,17 @@ extension NativeEngine {
             }
             if role=="AXWebArea" && (denied.isEmpty || !nodeSourceKnown) {throw NativeError("browser_origin_unknown","Every embedded WebArea needs its own trustworthy origin and host control-plane exclusions")}
             if isSecure(element) {continue}
+            let childInSheet = inSheet || role == "AXSheet"
+            if childInSheet && (role == "AXOutline" || role == "AXRow" || role == "AXCell") {continue}
             var children:CFTypeRef?
             let result=AXUIElementCopyAttributeValue(element,kAXChildrenAttribute as CFString,&children)
-            guard result == .success || result == .noValue || result == .attributeUnsupported else {throw NativeError("browser_origin_unknown","AX origin inspection is incomplete")}
+            guard result == .success || result == .noValue || result == .attributeUnsupported else {
+                if childInSheet {continue}
+                throw NativeError("browser_origin_unknown","AX origin inspection is incomplete")
+            }
             if let list=children as? [AXUIElement] {
-                guard queue.count+list.count<=4000 else {throw NativeError("browser_origin_unknown","Origin inspection exceeded its limit")};queue.append(contentsOf:list)
+                guard queue.count+list.count<=4000 else {throw NativeError("browser_origin_unknown","Origin inspection exceeded its limit")}
+                queue.append(contentsOf:list.map { ($0,childInSheet) })
             }
         }
         if browser && !documentKnown {throw NativeError("browser_origin_unknown","Browser does not expose a trustworthy document origin through AX; use authorized CDP")}
