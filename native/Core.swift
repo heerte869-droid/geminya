@@ -230,7 +230,7 @@ private let observeTier2Attrs: [String] = [
     kAXChildrenAttribute,
 ]
 func isBenignAXError(_ code: AXError) -> Bool {
-    code == .success || code == .noValue || code == .attributeUnsupported
+    code == .success || code == .noValue || code == .attributeUnsupported || code == .notImplemented
 }
 func decodeAXBatchSlot(_ raw: CFTypeRef) -> (value: CFTypeRef?, error: AXError) {
     if CFGetTypeID(raw) == CFNullGetTypeID() {
