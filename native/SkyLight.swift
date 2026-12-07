@@ -52,11 +52,17 @@ final class SkyLightBridge {
     static func stamps(pid:pid_t,window:CGWindowID,group:Int64,phase:Int64,button:Int64,count:Int64)->[(UInt32,Int64)] {
         [(0,phase),(1,count),(3,button),(7,3),(40,Int64(pid)),(51,Int64(window)),(58,group),(91,Int64(window)),(92,Int64(window))]
     }
-    func stamp(_ event:CGEvent,pid:pid_t,window:CGWindowID,local:CGPoint,group:Int64,phase:Int64=3,button:Int64=0,count:Int64=1) throws {
+    static func keyboardStamps(pid:pid_t,window:CGWindowID,group:Int64)->[(UInt32,Int64)] {
+        [(40,Int64(pid)),(51,Int64(window)),(58,group),(91,Int64(window)),(92,Int64(window))]
+    }
+    func stamp(_ event:CGEvent,pid:pid_t,window:CGWindowID,local:CGPoint,group:Int64,phase:Int64=3,button:Int64=0,count:Int64=1,keyboard:Bool=false) throws {
         guard let location,let field,available else {throw NativeError("background_unavailable","Private window stamps are unavailable")}
         let pointer=Unmanaged.passUnretained(event).toOpaque()
         location(pointer,local.x,local.y)
-        for (key,value) in Self.stamps(pid:pid,window:window,group:group,phase:phase,button:button,count:count) {field(pointer,key,value)}
+        let pairs = keyboard
+            ? Self.keyboardStamps(pid:pid,window:window,group:group)
+            : Self.stamps(pid:pid,window:window,group:group,phase:phase,button:button,count:count)
+        for (key,value) in pairs {field(pointer,key,value)}
         event.setIntegerValueField(.eventSourceUserData,value:WhaleEvents.tag)
     }
     func send(_ event:CGEvent,pid:pid_t) throws {
@@ -107,7 +113,15 @@ extension NativeEngine {
                 if verifyRawFocus,let expected=rawFocus,!CFEqual(element,expected) {throw NativeError("focus_changed","Focused input does not match the requested elementRef")}
                 guard !isSecure(element),let owner=ax(element,kAXWindowAttribute),CFEqual(owner,t.element) else {throw NativeError("secure_content","Focused element is secure or belongs to another window")}
             } else if verifyRawFocus {
-                throw NativeError("background_unavailable","No exact focused input element is exposed")
+                // Inactive Electron/Chromium apps often report nil for app-level AXFocusedUIElement
+                // even when the explicitly validated elementRef has AXFocused == true inside target window.
+                if let expected=rawFocus, !isSecure(expected),
+                   (ax(expected,kAXFocusedAttribute) as? Bool == true),
+                   let owner=ax(expected,kAXWindowAttribute), CFEqual(owner,t.element) {
+                    // Validated element-local focus inside exact target window.
+                } else {
+                    throw NativeError("background_unavailable","No exact focused input element is exposed")
+                }
             }
         }
         // Refuse if any visible field became secure after the original observation.
@@ -152,13 +166,29 @@ extension NativeEngine {
         try targetedDispatch(event,s,t,generation:generation,tracking:phase != .up ? (token,cleanup) : nil,releaseToken:phase == .up ? token : nil)
     }
     func targetedKey(_ chord:KeyChord,point:CGPoint?=nil,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
+        // Ensure a secondary window in an inactive app is its app-local AXMain window
+        // (does not activate the app or disturb the user's foreground window) so Electron/AppKit
+        // routes background PID keyboard events to this exact window.
+        if !t.app.isActive && (ax(t.element,kAXMainAttribute) as? Bool != true) {
+            var mainSettable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(t.element,kAXMainAttribute as CFString,&mainSettable) == .success, mainSettable.boolValue {
+                _ = AXUIElementSetAttributeValue(t.element,kAXMainAttribute as CFString,kCFBooleanTrue)
+            }
+        }
         let src=CGEventSource(stateID:.hidSystemState)
         guard let down=CGEvent(keyboardEventSource:src,virtualKey:chord.code,keyDown:true),let up=CGEvent(keyboardEventSource:src,virtualKey:chord.code,keyDown:false) else {throw NativeError("delivery_failed","Cannot create targeted key event")}
         down.flags=chord.flags;up.flags=chord.flags
+        // Explicit Unicode control chars ensure Chromium/Electron keydown handlers see "\r"/"\t"/etc.
+        let controlChar:UniChar? = chord.flags.isEmpty ? ([36:13,76:13,48:9,53:27,51:8,49:32][chord.code]) : nil
+        if let ch = controlChar {
+            var units:[UniChar] = [ch]
+            down.keyboardSetUnicodeString(stringLength:1,unicodeString:&units)
+            up.keyboardSetUnicodeString(stringLength:1,unicodeString:&units)
+        }
         let pt=point ?? CGPoint(x:s.frame.midX,y:s.frame.midY)
         let local=CGPoint(x:pt.x-s.frame.minX,y:pt.y-s.frame.minY)
         let group=Int64.random(in:1...Int64.max)
-        for event in [down,up] {try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:local,group:group)}
+        for event in [down,up] {try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:local,group:group,keyboard:true)}
         let token="targeted-key-\(chord.code)"
         let cleanup:()->Void = {[weak self] in
             guard let self,let app=NSRunningApplication(processIdentifier:s.pid),!app.isTerminated,app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return};try? self.privateInput.send(up,pid:s.pid)
@@ -168,17 +198,35 @@ extension NativeEngine {
         try targetedDispatch(up,s,t,generation:generation,keyboard:true,verifyRawFocus:false,releaseToken:token)
     }
     func targetedUnicode(_ text:String,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
+        if !t.app.isActive && (ax(t.element,kAXMainAttribute) as? Bool != true) {
+            var mainSettable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(t.element,kAXMainAttribute as CFString,&mainSettable) == .success, mainSettable.boolValue {
+                _ = AXUIElementSetAttributeValue(t.element,kAXMainAttribute as CFString,kCFBooleanTrue)
+            }
+        }
+        // Run full AX preflight & capture-safety check once per burst instead of twice per character,
+        // while still checking pause/cancellation and foreground stability on every keystroke.
+        try backgroundPreflight(s,t,keyboard:true,verifyRawFocus:true,generation:generation)
+        let src=CGEventSource(stateID:.hidSystemState)
+        let previous=NSWorkspace.shared.frontmostApplication?.processIdentifier
         for character in text {
+            try state.check(generation)
             let units=Array(String(character).utf16)
-            guard units.count<=128,let down=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),let up=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else {throw NativeError("unsupported","Cannot encode Unicode grapheme")}
+            guard units.count<=128,let down=CGEvent(keyboardEventSource:src,virtualKey:0,keyDown:true),let up=CGEvent(keyboardEventSource:src,virtualKey:0,keyDown:false) else {throw NativeError("unsupported","Cannot encode Unicode grapheme")}
             units.withUnsafeBufferPointer { buffer in down.keyboardSetUnicodeString(stringLength:units.count,unicodeString:buffer.baseAddress!);up.keyboardSetUnicodeString(stringLength:units.count,unicodeString:buffer.baseAddress!) }
             let group=Int64.random(in:1...Int64.max)
-            for event in [down,up] {event.flags=[];try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:CGPoint(x:s.frame.width/2,y:s.frame.height/2),group:group)}
+            for event in [down,up] {event.flags=[];try privateInput.stamp(event,pid:s.pid,window:s.windowID,local:CGPoint(x:s.frame.width/2,y:s.frame.height/2),group:group,keyboard:true)}
             let cleanup:()->Void = {[weak self] in
                 guard let self,let app=NSRunningApplication(processIdentifier:s.pid),!app.isTerminated,app.bundleIdentifier==s.bundle,processStartIdentity(for:app)==s.processStart else {return};try? self.privateInput.send(up,pid:s.pid)
             }
-            try targetedDispatch(down,s,t,generation:generation,keyboard:true,tracking:("targeted-unicode",cleanup))
-            try targetedDispatch(up,s,t,generation:generation,keyboard:true,verifyRawFocus:false,releaseToken:"targeted-unicode")
+            var deliveryError:Error?
+            try state.dispatchTracking(generation,token:"targeted-unicode",release:cleanup) {do {try privateInput.send(down,pid:s.pid)} catch {deliveryError=error}}
+            if let error=deliveryError {state.removeRelease("targeted-unicode");throw error}
+            try state.dispatchRelease(generation,token:"targeted-unicode") {try privateInput.send(up,pid:s.pid)}
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier==previous else {
+                state.pause();state.releaseOwnInputs();pausedNotification?()
+                throw NativeError("foreground_changed","Target app changed foreground as a side effect; control paused")
+            }
             Thread.sleep(forTimeInterval:0.005)
         }
     }

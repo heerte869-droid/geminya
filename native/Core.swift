@@ -652,6 +652,7 @@ final class NativeEngine: @unchecked Sendable {
             let ref=UUID().uuidString
             // Tier 1: query ONLY security & geometry attributes first (zero read of value/children on secure controls).
             let tier1=axBatch(e,observeTier1Attrs)
+            if let tier1, tier1[0].error == .invalidUIElement { continue }
             let roleRaw=(tier1 != nil ? tier1![0].value as? String : axString(e,kAXRoleAttribute))
             let role=roleRaw.map { String($0.prefix(4096)) } ?? "AXUnknown"
             let secret:Bool

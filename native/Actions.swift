@@ -119,7 +119,27 @@ extension NativeEngine {
             verified=true;verification="AXSelectedTextRange read-back matched the unique requested range."
         case "type":
             let text=try textParam(p,preferred:"text",allowEmpty:true)
-            if let e, axString(e.element,kAXRoleAttribute)==kAXTextFieldRole || axString(e.element,kAXRoleAttribute)==kAXTextAreaRole {
+            let isShortWebTextField:Bool = {
+                guard let e, mode == "preserve", !text.isEmpty, text.count <= 64,
+                      axString(e.element,kAXRoleAttribute) == kAXTextFieldRole,
+                      privateInput.available && privateInput.enabled && CGPreflightListenEventAccess() else { return false }
+                var cur:AXUIElement? = e.element
+                for _ in 0..<24 {
+                    guard let c = cur else { break }
+                    if axString(c,kAXRoleAttribute) == "AXWebArea" { return true }
+                    if let par = ax(c,kAXParentAttribute), CFGetTypeID(par) == AXUIElementGetTypeID() { cur = (par as! AXUIElement) } else { break }
+                }
+                return false
+            }()
+            if isShortWebTextField, let e {
+                _=try revalidate(s,element:e)
+                var focusSettable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(e.element,kAXFocusedAttribute as CFString,&focusSettable) == .success, focusSettable.boolValue {
+                    _ = AXUIElementSetAttributeValue(e.element,kAXFocusedAttribute as CFString,kCFBooleanTrue)
+                }
+                rawFocus = e.element
+                try targetedUnicode(text,snapshot:s,target:t,generation:generation);route="targeted-unicode"
+            } else if let e, axString(e.element,kAXRoleAttribute)==kAXTextFieldRole || axString(e.element,kAXRoleAttribute)==kAXTextAreaRole {
                 var settable=DarwinBoolean(false)
                 let selection=ax(e.element,kAXSelectedTextRangeAttribute)
                 if AXUIElementIsAttributeSettable(e.element,kAXSelectedTextAttribute as CFString,&settable) == .success,settable.boolValue,selection != nil {
@@ -146,7 +166,17 @@ extension NativeEngine {
                 }
             } else {
                 if mode != "preserve" {try prepareKeyboard(s,t,p,generation:generation);try typeUnicode(text,snapshot:s,target:t,generation:generation);route="app-unicode"}
-                else {try targetedUnicode(text,snapshot:s,target:t,generation:generation);route="targeted-unicode"}
+                else {
+                    if let e {
+                        _=try revalidate(s,element:e)
+                        var focusSettable = DarwinBoolean(false)
+                        if AXUIElementIsAttributeSettable(e.element,kAXFocusedAttribute as CFString,&focusSettable) == .success, focusSettable.boolValue {
+                            _ = AXUIElementSetAttributeValue(e.element,kAXFocusedAttribute as CFString,kCFBooleanTrue)
+                        }
+                        rawFocus = e.element
+                    }
+                    try targetedUnicode(text,snapshot:s,target:t,generation:generation);route="targeted-unicode"
+                }
             }
         case "click":
             let count=try boundedInt(p["count"],1,1,2);let button=p["button"] as? String ?? "left"
@@ -167,8 +197,8 @@ extension NativeEngine {
             }()
             let canTargetedPointer = privateInput.available && privateInput.enabled && CGPreflightListenEventAccess() && hasWindowMain && (e == nil || e!.frame != nil)
             let preferPointer = canTargetedPointer && (
-                (explicitCoords && !isNativeButton) ||
-                (e != nil && [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(e!.role))
+                (explicitCoords && !isNativeButton && (t.app.isActive || semanticTarget == nil)) ||
+                (e != nil && [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(e!.role) && (t.app.isActive || !axActions(e!.element).contains(kAXPressAction)))
             )
             // Native NSOutlineView / NSTableView rows (including remote XPC NSOpenPanel file sheets)
             // live in a separate XPC view service and select cleanly via kAXSelectedAttribute.
@@ -234,20 +264,29 @@ extension NativeEngine {
                 route = "accessibility"
                 if count == 2, let sheet = sheetEl {
                     // Double-clicking a row inside an NSOpenPanel AXSheet atomically confirms
-                    // via the sheet's AXDefaultButton or matching confirm button ("打开"/"Open"/etc.).
-                    let confirmTitles = Set(["打开","Open","选择","Choose","上传","Upload","存储","Save","好","OK"])
+                    // via the sheet's AXDefaultButton or an AXButton STRICTLY inside `sheet`
+                    // (never scanning parent-window elements behind the sheet).
                     var confirmBtn:AXUIElement? = nil
                     if let defObj = ax(sheet,kAXDefaultButtonAttribute), CFGetTypeID(defObj) == AXUIElementGetTypeID() {
                         confirmBtn = (defObj as! AXUIElement)
                     } else {
-                        let sheetFrame = axFrame(sheet)
-                        for rec in s.elements.values where rec.role == kAXButtonRole {
-                            guard let title = axString(rec.element,kAXTitleAttribute,limit:64),
-                                  confirmTitles.contains(title) else { continue }
-                            if let sf = sheetFrame, let bf = rec.frame, !sf.intersects(bf) { continue }
-                            confirmBtn = rec.element
-                            break
+                        let primaryTitles = Set(["打开","Open","存储","Save"])
+                        let fallbackTitles = Set(["选择","Choose","好","OK"])
+                        var fallbackBtn:AXUIElement? = nil
+                        var sq:[AXUIElement] = [sheet]; var si = 0
+                        while si < sq.count && si < 200 {
+                            let node = sq[si]; si += 1
+                            let r = axString(node,kAXRoleAttribute)
+                            if r == kAXButtonRole, let title = axString(node,kAXTitleAttribute,limit:64) {
+                                if primaryTitles.contains(title) { confirmBtn = node; break }
+                                if fallbackBtn == nil && fallbackTitles.contains(title) { fallbackBtn = node }
+                            }
+                            if r != "AXOutline" && r != "AXTable",
+                               let ch = ax(node,kAXChildrenAttribute) as? [AXUIElement] {
+                                sq.append(contentsOf:ch)
+                            }
                         }
+                        if confirmBtn == nil { confirmBtn = fallbackBtn }
                     }
                     if let defBtn = confirmBtn {
                         for _ in 0..<16 {
@@ -265,10 +304,73 @@ extension NativeEngine {
                         }
                     }
                 }
-            } else if !preferPointer,let element=semanticTarget,count==1,button=="left",axActions(element).contains(kAXPressAction) {
-                if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
-                try state.dispatch(generation) { guard AXUIElementPerformAction(element,kAXPressAction as CFString) == .success else { throw NativeError("delivery_failed","AXPress was rejected") } }
-                verification="AXPress accepted; action effect is not inferred from the transport response."
+            } else if !preferPointer,let element=semanticTarget,count==1,button=="left" {
+                let advertisedPress = axActions(element).contains(kAXPressAction)
+                // Chromium / Electron (BrowserAccessibilityCocoa) omits AXPress from
+                // AXCopyActionNames for clickable <div>/<span>/<img> web nodes, yet still
+                // handles AXUIElementPerformAction(kAXPressAction) via kDoDefault -> DOM click
+                // in pure background without activating the window.
+                let isWebClickableFallback:Bool = {
+                    guard !advertisedPress else { return false }
+                    guard let r = axString(element,kAXRoleAttribute),
+                          ["AXGroup","AXStaticText","AXImage","AXGenericElement","AXList","AXTab","AXHeading","AXCell"].contains(r) else { return false }
+                    var cur:AXUIElement? = element
+                    for _ in 0..<24 {
+                        guard let c = cur else { break }
+                        if axString(c,kAXRoleAttribute) == "AXWebArea" { return true }
+                        if let p = ax(c,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
+                            cur = (p as! AXUIElement)
+                        } else { break }
+                    }
+                    return false
+                }()
+                if advertisedPress {
+                    if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
+                    // Readonly web <input> dropdown controllers (e.g. Vue/ElementUI selects) only
+                    // focus on AXPress of the input; pressing their parent AXGroup opens the menu.
+                    var isReadonlyWebInput = false
+                    if targetRole == kAXTextFieldRole {
+                        var settable = DarwinBoolean(false)
+                        let writable = AXUIElementIsAttributeSettable(element,kAXValueAttribute as CFString,&settable) == .success && settable.boolValue
+                        if !writable {
+                            var cur:AXUIElement? = element
+                            for _ in 0..<24 {
+                                guard let c = cur else { break }
+                                if axString(c,kAXRoleAttribute) == "AXWebArea" { isReadonlyWebInput = true; break }
+                                if let p = ax(c,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() { cur = (p as! AXUIElement) } else { break }
+                            }
+                        }
+                    }
+                    try state.dispatch(generation) {
+                        guard AXUIElementPerformAction(element,kAXPressAction as CFString) == .success else { throw NativeError("delivery_failed","AXPress was rejected") }
+                        if isReadonlyWebInput,
+                           let p = ax(element,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
+                            _ = AXUIElementPerformAction(p as! AXUIElement,kAXPressAction as CFString)
+                        }
+                    }
+                    verification="AXPress accepted; action effect is not inferred from the transport response."
+                } else if isWebClickableFallback {
+                    if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
+                    var pressed = false
+                    try state.dispatch(generation) {
+                        pressed = (AXUIElementPerformAction(element,kAXPressAction as CFString) == .success)
+                    }
+                    if pressed {
+                        verification="Web AXPress (kDoDefault) accepted in background; action effect is not inferred from the transport response."
+                    } else {
+                        let group=Int64.random(in:1...Int64.max)
+                        try targetedPointer(.down,point:at,button:button,count:1,group:group,snapshot:s,target:t,generation:generation)
+                        Thread.sleep(forTimeInterval:0.028)
+                        try targetedPointer(.up,point:at,button:button,count:1,group:group,snapshot:s,target:t,generation:generation)
+                        route="targeted-pointer"
+                    }
+                } else {
+                    let group=Int64.random(in:1...Int64.max)
+                    try targetedPointer(.down,point:at,button:button,count:1,group:group,snapshot:s,target:t,generation:generation)
+                    Thread.sleep(forTimeInterval:0.028)
+                    try targetedPointer(.up,point:at,button:button,count:1,group:group,snapshot:s,target:t,generation:generation)
+                    route="targeted-pointer"
+                }
             } else {
                 let group=Int64.random(in:1...Int64.max)
                 for i in 1...count {
@@ -282,7 +384,7 @@ extension NativeEngine {
         case "axAction":
             guard let e else { throw NativeError("invalid_params","axAction requires elementRef") }
             let action=try str(p,"axAction",max:128)
-            var allowed=Set([kAXPressAction,kAXIncrementAction,kAXDecrementAction,kAXConfirmAction,kAXCancelAction,kAXShowMenuAction,kAXPickAction,kAXRaiseAction,"AXScrollUpByPage","AXScrollDownByPage","AXScrollLeftByPage","AXScrollRightByPage"])
+            var allowed=Set([kAXPressAction,kAXIncrementAction,kAXDecrementAction,kAXConfirmAction,kAXCancelAction,kAXShowMenuAction,kAXPickAction,kAXRaiseAction,"AXScrollToVisible","AXScrollUpByPage","AXScrollDownByPage","AXScrollLeftByPage","AXScrollRightByPage"])
             if s.bundle != "com.apple.finder" && (e.role == "AXCell" || e.role == "AXRow") {
                 allowed.insert("AXOpen")
             }
@@ -292,7 +394,17 @@ extension NativeEngine {
         case "press":
             let chord=try KeyChord.parse(str(p,"key",max:128))
             if mode != "preserve" {try prepareKeyboard(s,t,p,generation:generation);try key(chord,point:at,snapshot:s,target:t,generation:generation);route="app-key"}
-            else {try targetedKey(chord,point:at,snapshot:s,target:t,generation:generation);route="targeted-key"}
+            else {
+                if let e {
+                    _=try revalidate(s,element:e)
+                    var focusSettable = DarwinBoolean(false)
+                    if AXUIElementIsAttributeSettable(e.element,kAXFocusedAttribute as CFString,&focusSettable) == .success, focusSettable.boolValue {
+                        _ = AXUIElementSetAttributeValue(e.element,kAXFocusedAttribute as CFString,kCFBooleanTrue)
+                    }
+                    rawFocus = e.element
+                }
+                try targetedKey(chord,point:at,snapshot:s,target:t,generation:generation);route="targeted-key"
+            }
         case "scroll":
             let direction=try str(p,"direction",max:8)
             guard ["up","down","left","right"].contains(direction) else { throw NativeError("invalid_params","Invalid scroll direction") }
@@ -359,7 +471,13 @@ extension NativeEngine {
         var settable=DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(e.element,kAXValueAttribute as CFString,&settable) == .success,settable.boolValue else { throw NativeError("unsupported","AXValue is not settable") }
         _=try revalidate(s,element:e)
-        try state.dispatch(generation) { guard AXUIElementSetAttributeValue(e.element,kAXValueAttribute as CFString,text as CFString) == .success else { throw NativeError("delivery_failed","AX value assignment rejected") } }
+        try state.dispatch(generation) {
+            var focusSettable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(e.element,kAXFocusedAttribute as CFString,&focusSettable) == .success, focusSettable.boolValue {
+                _ = AXUIElementSetAttributeValue(e.element,kAXFocusedAttribute as CFString,kCFBooleanTrue)
+            }
+            guard AXUIElementSetAttributeValue(e.element,kAXValueAttribute as CFString,text as CFString) == .success else { throw NativeError("delivery_failed","AX value assignment rejected") }
+        }
     }
     func selectText(_ s:SnapshotRecord,_ e:ElementRecord,_ p:[String:Any],generation:UInt64) throws {
         let selection=p["selection"] as? [String:Any] ?? p
@@ -413,9 +531,23 @@ extension NativeEngine {
     func semanticClickTarget(_ s:SnapshotRecord,_ e:ElementRecord?,point:CGPoint) throws -> AXUIElement? {
         if let e { return e.element }
         let root=AXUIElementCreateApplication(s.pid);var hit:AXUIElement?
-        guard AXUIElementCopyElementAtPosition(root,Float(point.x),Float(point.y),&hit) == .success,let hit,!isSecure(hit),let cached=s.elements.values.first(where:{CFEqual($0.element,hit)}) else { return nil }
-        _=try revalidate(s,element:cached)
-        return hit
+        guard AXUIElementCopyElementAtPosition(root,Float(point.x),Float(point.y),&hit) == .success,let hit,!isSecure(hit) else { return nil }
+        if let cached=s.elements.values.first(where:{CFEqual($0.element,hit)}) {
+            _=try revalidate(s,element:cached)
+            return hit
+        }
+        // Empty layout/image AXGroup containers inside AXWebArea (e.g. CSS background-image
+        // thumbnails) are skipped from the compact tree; allow hit-tested web nodes that
+        // belong to the exact observed window to receive background Web AXPress.
+        if let owner=ax(hit,kAXWindowAttribute),CFEqual(owner,s.window) {
+            var cur:AXUIElement? = hit
+            for _ in 0..<24 {
+                guard let c = cur else { break }
+                if axString(c,kAXRoleAttribute) == "AXWebArea" { _=try revalidate(s); return hit }
+                if let p = ax(c,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() { cur = (p as! AXUIElement) } else { break }
+            }
+        }
+        return nil
     }
     func foreground(_ t:WindowTarget,_ p:[String:Any],generation:UInt64) throws {
         guard p["foregroundApproved"] as? Bool == true else { throw NativeError("approval_required","Foreground input requires a separate trusted approval") }

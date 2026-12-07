@@ -62,7 +62,10 @@ extension NativeEngine {
             guard index<4000 else {throw NativeError("browser_origin_unknown","Cannot completely inspect window origins")}
             let (element,inSheet)=queue[index];index+=1
             guard visited.insert(element) else {continue}
-            guard let role=axString(element,kAXRoleAttribute) else {
+            var roleRef:CFTypeRef?
+            let roleStatus=AXUIElementCopyAttributeValue(element,kAXRoleAttribute as CFString,&roleRef)
+            if roleStatus == .invalidUIElement {continue}
+            guard roleStatus == .success, let role=roleRef as? String else {
                 if inSheet {continue}
                 throw NativeError("browser_origin_unknown","An AX node has no inspectable role")
             }
@@ -90,6 +93,7 @@ extension NativeEngine {
             if childInSheet && (role == "AXOutline" || role == "AXRow" || role == "AXCell") {continue}
             var children:CFTypeRef?
             let result=AXUIElementCopyAttributeValue(element,kAXChildrenAttribute as CFString,&children)
+            if result == .invalidUIElement {continue}
             guard result == .success || result == .noValue || result == .attributeUnsupported else {
                 if childInSheet {continue}
                 throw NativeError("browser_origin_unknown","AX origin inspection is incomplete")
