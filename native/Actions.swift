@@ -201,6 +201,34 @@ extension NativeEngine {
                 verified = (ax(rowEl,kAXSelectedAttribute) as? Bool == true)
                 verification = verified ? "AXRow selected via kAXSelectedAttribute." : "AXRow selection requested."
                 route = "accessibility"
+                if count == 2 {
+                    // Double-clicking a row inside an NSOpenPanel AXSheet atomically confirms
+                    // via the sheet's AXDefaultButton (e.g. "打开" / "Open") without a second turn.
+                    var ancestor:AXUIElement? = rowEl
+                    var sheetEl:AXUIElement? = nil
+                    for _ in 0..<12 {
+                        guard let cur = ancestor else { break }
+                        if axString(cur,kAXRoleAttribute) == "AXSheet" { sheetEl = cur; break }
+                        if let p = ax(cur,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
+                            ancestor = (p as! AXUIElement)
+                        } else { break }
+                    }
+                    if let sheet = sheetEl,
+                       let defObj = ax(sheet,kAXDefaultButtonAttribute),
+                       CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+                        let defBtn = defObj as! AXUIElement
+                        for _ in 0..<10 {
+                            if ax(defBtn,kAXEnabledAttribute) as? Bool != false { break }
+                            Thread.sleep(forTimeInterval:0.025)
+                        }
+                        if ax(defBtn,kAXEnabledAttribute) as? Bool != false {
+                            try state.dispatch(generation) {
+                                _ = AXUIElementPerformAction(defBtn,kAXPressAction as CFString)
+                            }
+                            verification = "AXRow selected and sheet default button pressed."
+                        }
+                    }
+                }
             } else if !preferPointer,let element=semanticTarget,count==1,button=="left",axActions(element).contains(kAXPressAction) {
                 if let e { _=try revalidate(s,element:e) } else { _=try revalidate(s) }
                 try state.dispatch(generation) { guard AXUIElementPerformAction(element,kAXPressAction as CFString) == .success else { throw NativeError("delivery_failed","AXPress was rejected") } }

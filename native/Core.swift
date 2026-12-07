@@ -608,7 +608,11 @@ final class NativeEngine: @unchecked Sendable {
         try state.check(s.generation)
         guard millis()-s.at<=120000 else { throw NativeError("stale_snapshot","Snapshot expired") }
         let t=try target(s.bundle,s.windowID)
-        guard t.app.processIdentifier==s.pid,processStartIdentity(for:t.app)==s.processStart,CFEqual(t.element,s.window),sameRect(t.frame,s.frame) else { throw NativeError("stale_snapshot","Target process, window identity, or geometry changed") }
+        let sameSize = abs(t.frame.width-s.frame.width)<0.5 && abs(t.frame.height-s.frame.height)<0.5
+        let geometryValid = element != nil ? sameSize : sameRect(t.frame,s.frame)
+        guard t.app.processIdentifier==s.pid,processStartIdentity(for:t.app)==s.processStart,CFEqual(t.element,s.window),geometryValid else { throw NativeError("stale_snapshot","Target process, window identity, or geometry changed") }
+        let dx = t.frame.minX - s.frame.minX
+        let dy = t.frame.minY - s.frame.minY
         try assertControlPlane(t.element,bundle:s.bundle,denied:s.deniedOrigins)
         if let e=element {
             guard !e.secure,!isSecure(e.element) else { throw NativeError("secure_content","Secure controls are never actionable") }
@@ -618,7 +622,7 @@ final class NativeEngine: @unchecked Sendable {
                 current=children[index]
             }
             guard CFEqual(current,e.element),(axString(current,kAXRoleAttribute) ?? "")==e.role,axFingerprint(current)==e.fingerprint else { throw NativeError("stale_element","Exact element identity or semantic fingerprint changed") }
-            if let old=e.frame { guard let now=axFrame(current),sameRect(now,old) else { throw NativeError("stale_element","Element geometry changed") } }
+            if let old=e.frame { guard let now=axFrame(current),sameRect(now.offsetBy(dx:-dx,dy:-dy),old) else { throw NativeError("stale_element","Element geometry changed") } }
             guard ax(current,kAXEnabledAttribute) as? Bool != false else { throw NativeError("disabled_element","Element is disabled") }
         }
         return t
