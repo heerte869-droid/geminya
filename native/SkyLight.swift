@@ -83,12 +83,24 @@ extension NativeEngine {
         // no-raise focus records or mutate another app's foreground focus.
         let focusedWin = ax(root,kAXFocusedWindowAttribute)
         let mainWin = ax(root,kAXMainWindowAttribute)
-        let ownsFocus = (focusedWin != nil && CFEqual(focusedWin!,t.element)) ||
-            (mainWin != nil && CFEqual(mainWin!,t.element)) ||
-            (focusedWin != nil && CFGetTypeID(focusedWin!) == AXUIElementGetTypeID() &&
-             axString(focusedWin as! AXUIElement,kAXRoleAttribute) == "AXSheet" &&
-             ax(focusedWin as! AXUIElement,kAXParentAttribute).map { CFEqual($0,t.element) } == true)
-        guard ownsFocus else {throw NativeError("background_unavailable","Exact target is not the application's existing focused or main window")}
+        func matchesTargetWindow(_ candidate:CFTypeRef?) -> Bool {
+            guard let candidate, CFGetTypeID(candidate) == AXUIElementGetTypeID() else { return false }
+            let el = candidate as! AXUIElement
+            if CFEqual(el,t.element) { return true }
+            if let f = axFrame(el), sameRect(f,t.frame) { return true }
+            if axString(el,kAXRoleAttribute) == "AXSheet",
+               let parent = ax(el,kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() {
+                let pEl = parent as! AXUIElement
+                if CFEqual(pEl,t.element) { return true }
+                if let pf = axFrame(pEl), sameRect(pf,t.frame) { return true }
+            }
+            return false
+        }
+        // Also permit when the target window itself reports AXMain == true or AXFocused == true
+        let selfFocused = (ax(t.element,kAXFocusedAttribute) as? Bool == true) || (ax(t.element,kAXMainAttribute) as? Bool == true)
+        guard selfFocused || matchesTargetWindow(focusedWin) || matchesTargetWindow(mainWin) || t.app.isActive else {
+            throw NativeError("background_unavailable","Exact target is not the application's existing focused or main window")
+        }
         if keyboard {
             if let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID() {
                 let element=focused as! AXUIElement
