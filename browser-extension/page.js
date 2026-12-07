@@ -36,8 +36,8 @@ export async function operate(input) {
       }
     };
 
-    // Walk light DOM + open Shadow DOM trees (Lit, Polymer, Material Web, Colab, YouTube, etc.)
-    function queryAllDeep(root, selector, maxDepth = 6, maxNodes = 3200) {
+    // Walk light DOM + open Shadow DOM trees (Lit, Polymer, Material Web, Colab, YouTube, Reddit, etc.)
+    function queryAllDeep(root, selector, maxDepth = 8, maxNodes = 8000) {
       const results = [];
       const seen = new Set();
       let scanned = 0;
@@ -176,7 +176,10 @@ export async function operate(input) {
           'radio',
           'switch',
           'menuitem',
+          'menuitemradio',
+          'menuitemcheckbox',
           'option',
+          'treeitem',
           'combobox',
           'listbox',
           'textbox',
@@ -193,13 +196,17 @@ export async function operate(input) {
       if (n.matches?.('input[type=search]')) return 'searchbox';
       if (n.matches?.('a[href]')) return 'link';
       if (tag === 'video') return 'video';
+      if (tag === 'li') return 'option';
       if (
         n.matches?.('button,summary,input[type=button],input[type=submit],input[type=reset]') ||
         /^(?:md-|mwc-|paper-|colab-|yt-).*(?:button|chip|tab)$/i.test(tag)
       ) {
         return 'button';
       }
-      return 'textbox';
+      if (tag === 'input' || tag === 'textarea' || n.isContentEditable) {
+        return 'textbox';
+      }
+      return 'button';
     }
 
     function playerId(video) {
@@ -291,9 +298,14 @@ export async function operate(input) {
         '[role=radio]',
         '[role=switch]',
         '[role=menuitem]',
+        '[role=menuitemradio]',
+        '[role=menuitemcheckbox]',
         '[role=combobox]',
         '[role=option]',
+        '[role=treeitem]',
         '[role=slider]',
+        '[onclick]',
+        '[tabindex]:not([tabindex="-1"])',
         'video',
         '[contenteditable=true]',
         'md-filled-button',
@@ -313,24 +325,97 @@ export async function operate(input) {
       }
 
       const rawCandidates = queryAllDeep(document, selector);
+      const standardSet = new Set();
+      const popupInView = [];
       const inView = [];
       const offView = [];
+      const POPUP_CONTAINER =
+        '[role=dialog],[aria-modal=true],dialog,.flairselector,[role=listbox],[role=menu],[role=radiogroup]';
+
+      const pushCandidate = (n, r) => {
+        const visibleInViewport =
+          r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+        if (visibleInViewport) {
+          if (n.closest?.(POPUP_CONTAINER)) popupInView.push({ n, r });
+          else inView.push({ n, r });
+        } else {
+          offView.push({ n, r });
+        }
+      };
 
       for (const n of rawCandidates) {
         if (n.matches?.(secret) || isHiddenEl(n)) continue;
         const r = n.getBoundingClientRect();
         if (r.width < 1 || r.height < 1) continue;
-        // Skip custom web component host if its own shadowRoot already contains a native button we captured
+        // Skip custom web component host if its own shadowRoot already contains a native control we captured
         if (n.shadowRoot && n.shadowRoot.querySelector('button,a[href],input,textarea,select')) {
           continue;
         }
-        const visibleInViewport =
-          r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
-        if (visibleInViewport) inView.push({ n, r });
-        else offView.push({ n, r });
+        // Skip generic non-interactive container divs/sections that only have tabindex for focus management
+        if (
+          n.hasAttribute?.('tabindex') &&
+          !n.matches?.(
+            'input,textarea,select,button,summary,a[href],[role],[onclick],label[for],[contenteditable=true]'
+          )
+        ) {
+          const style = getComputedStyle(n);
+          const txt = words(n.innerText || n.textContent);
+          if (style.cursor !== 'pointer' || !txt || txt.length > 100 || r.width > 640 || r.height > 120) {
+            continue;
+          }
+        }
+        standardSet.add(n);
+        pushCandidate(n, r);
       }
 
-      const ordered = [...inView, ...offView];
+      // Second pass: discover compact visible clickable elements that use CSS cursor:pointer
+      // or event delegation without ARIA roles (e.g., Reddit flair <li> items, custom dropdown options,
+      // OAuth buttons built from <div>/<span>).
+      const pointerPool = queryAllDeep(
+        document,
+        'li,label,a:not([href]),div,span',
+        8,
+        8000
+      );
+      const pointerAccepted = [];
+      const pointerAcceptedSet = new Set();
+      for (const el of pointerPool) {
+        if (standardSet.has(el) || pointerAcceptedSet.has(el)) continue;
+        if (el.tagName === 'LABEL' && el.control && standardSet.has(el.control)) continue;
+        if (el.matches?.(secret) || isHiddenEl(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 10 || r.height < 10 || r.width > 640 || r.height > 120) continue;
+        if (r.bottom < -240 || r.top > innerHeight + 240) continue;
+        const txt = words(el.innerText || el.textContent);
+        if (!txt || txt.length > 100) continue;
+        const inPopupList =
+          el.tagName === 'LI' && !!el.closest?.(POPUP_CONTAINER);
+        const style = getComputedStyle(el);
+        if (!inPopupList && style.cursor !== 'pointer') continue;
+        // Avoid duplicating elements already inside or wrapping a standard interactive control
+        let overlapsStandard = false;
+        for (const std of standardSet) {
+          if (shadowContains(std, el) || shadowContains(el, std)) {
+            overlapsStandard = true;
+            break;
+          }
+        }
+        if (overlapsStandard) continue;
+        // Avoid duplicating inner child (e.g., <span> inside <li cursor:pointer>) with identical text
+        let redundantChild = false;
+        for (const prev of pointerAccepted) {
+          if (shadowContains(prev.el, el) && prev.txt === txt) {
+            redundantChild = true;
+            break;
+          }
+        }
+        if (redundantChild) continue;
+        pointerAccepted.push({ el, r, txt });
+        pointerAcceptedSet.add(el);
+        pushCandidate(el, r);
+      }
+
+      const ordered = [...popupInView, ...inView, ...offView];
       const MAX_TREE = 220;
       for (const { n, r } of ordered) {
         if (tree.length >= MAX_TREE) {
@@ -461,12 +546,13 @@ export async function operate(input) {
       };
     }
 
+    const SNAPSHOT_TTL_MS = 60000;
     const s = globalThis[stateKey];
     const snapshotFresh = (snap) =>
       snap &&
       snap.snapshotId === input.snapshotId &&
       samePageUrl(snap.url, location.href) &&
-      Date.now() - snap.observedAt < 20000;
+      Date.now() - snap.observedAt < SNAPSHOT_TTL_MS;
 
     if (input.op === 'scroll' && !input.ref) {
       if (!snapshotFresh(s)) {
@@ -617,7 +703,7 @@ export async function operate(input) {
           !active() ||
           !samePageUrl(location.href, input.url) ||
           Date.now() >= input.deadline ||
-          Date.now() - s.observedAt >= 20000
+          Date.now() - s.observedAt >= SNAPSHOT_TTL_MS
         ) {
           throw new Error('目标已变化，请重新观察');
         }
