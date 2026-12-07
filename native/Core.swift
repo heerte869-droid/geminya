@@ -371,13 +371,13 @@ struct SnapshotRecord {
 final class SnapshotStore {
     private var snapshots:[String:SnapshotRecord]=[:]
     func put(_ snapshot: SnapshotRecord) {
-        snapshots=snapshots.filter { millis()-$0.value.at<45000 && $0.value.bundle != snapshot.bundle }
+        snapshots=snapshots.filter { millis()-$0.value.at<120000 && $0.value.bundle != snapshot.bundle }
         if snapshots.count>=32, let oldest=snapshots.min(by:{$0.value.at<$1.value.at})?.key { snapshots.removeValue(forKey:oldest) }
         snapshots[snapshot.id]=snapshot
     }
     func get(_ id:String, bundle:String, generation:UInt64, now:Double=millis()) throws -> SnapshotRecord {
         guard let s=snapshots[id],s.bundle==bundle else { throw NativeError("stale_snapshot","Snapshot is not current for this target") }
-        guard now>=s.at,now-s.at<=45000,s.generation==generation else { throw NativeError("stale_snapshot","Snapshot expired or was cancelled") }
+        guard now>=s.at,now-s.at<=120000,s.generation==generation else { throw NativeError("stale_snapshot","Snapshot expired or was cancelled") }
         return s
     }
     func consume(_ id:String) { snapshots.removeValue(forKey:id) }
