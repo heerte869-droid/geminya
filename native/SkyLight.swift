@@ -81,8 +81,14 @@ extension NativeEngine {
         let root=AXUIElementCreateApplication(s.pid)
         // An existing exact app-local key/main window is mandatory. Do not synthesize
         // no-raise focus records or mutate another app's foreground focus.
-        let activeAppWindow = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute)
-        guard let window=activeAppWindow,CFEqual(window,t.element) else {throw NativeError("background_unavailable","Exact target is not the application's existing focused or main window")}
+        let focusedWin = ax(root,kAXFocusedWindowAttribute)
+        let mainWin = ax(root,kAXMainWindowAttribute)
+        let ownsFocus = (focusedWin != nil && CFEqual(focusedWin!,t.element)) ||
+            (mainWin != nil && CFEqual(mainWin!,t.element)) ||
+            (focusedWin != nil && CFGetTypeID(focusedWin!) == AXUIElementGetTypeID() &&
+             axString(focusedWin as! AXUIElement,kAXRoleAttribute) == "AXSheet" &&
+             ax(focusedWin as! AXUIElement,kAXParentAttribute).map { CFEqual($0,t.element) } == true)
+        guard ownsFocus else {throw NativeError("background_unavailable","Exact target is not the application's existing focused or main window")}
         if keyboard {
             if let focused=ax(root,kAXFocusedUIElementAttribute),CFGetTypeID(focused)==AXUIElementGetTypeID() {
                 let element=focused as! AXUIElement

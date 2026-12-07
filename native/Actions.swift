@@ -187,7 +187,10 @@ extension NativeEngine {
         case "axAction":
             guard let e else { throw NativeError("invalid_params","axAction requires elementRef") }
             let action=try str(p,"axAction",max:128)
-            let allowed=Set([kAXPressAction,kAXIncrementAction,kAXDecrementAction,kAXConfirmAction,kAXCancelAction,kAXShowMenuAction,kAXPickAction,kAXRaiseAction,"AXScrollUpByPage","AXScrollDownByPage","AXScrollLeftByPage","AXScrollRightByPage"])
+            var allowed=Set([kAXPressAction,kAXIncrementAction,kAXDecrementAction,kAXConfirmAction,kAXCancelAction,kAXShowMenuAction,kAXPickAction,kAXRaiseAction,"AXScrollUpByPage","AXScrollDownByPage","AXScrollLeftByPage","AXScrollRightByPage"])
+            if s.bundle != "com.apple.finder" && (e.role == "AXCell" || e.role == "AXRow") {
+                allowed.insert("AXOpen")
+            }
             guard allowed.contains(action),axActions(e.element).contains(action),action != kAXRaiseAction else { throw NativeError("unsupported","AX action is not advertised or not permitted in this mode") }
             _=try revalidate(s,element:e)
             try state.dispatch(generation) { guard AXUIElementPerformAction(e.element,action as CFString) == .success else { throw NativeError("delivery_failed","AX action rejected") } }
