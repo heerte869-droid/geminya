@@ -663,6 +663,9 @@ export async function operate(input) {
       // Custom checkbox/radio overlaid by sibling label wrapper inside same label
       const closestLabel = targetEl.closest?.('label');
       if (closestLabel && shadowContains(closestLabel, hitEl)) return true;
+      // CodeMirror 5 / ByteMD hidden <textarea> overlaid by .CodeMirror-lines inside .CodeMirror
+      const closestCm = targetEl.tagName === 'TEXTAREA' ? targetEl.closest?.('.CodeMirror, .bytemd-editor') : null;
+      if (closestCm && shadowContains(closestCm, hitEl)) return true;
       return false;
     };
 
@@ -888,10 +891,87 @@ export async function operate(input) {
         if (el.isContentEditable) {
           attempted = true;
           el.focus();
-          const next = input.op === 'type' ? (el.innerText || '') + input.text : input.text;
-          el.innerText = next;
-          fireChanges(input.text);
-          return { fieldVerified: el.isConnected && el.innerText === next, changed: true };
+          const beforeText = (el.innerText || '').trim();
+          try {
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            if (input.op === 'type') range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          } catch {}
+          // 1. Try native paste event first — handled natively by Draft.js, Slate, Lexical, ProseMirror, TipTap.
+          let synced = false;
+          try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', input.text);
+            const ev = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: dt,
+            });
+            el.dispatchEvent(ev);
+            const afterPaste = (el.innerText || '').trim();
+            if (afterPaste && (afterPaste !== beforeText || afterPaste.includes(input.text.trim().slice(0, 24)))) {
+              synced = true;
+            }
+          } catch {}
+          // 2. Try execCommand('insertText') which fires real native beforeinput/input events.
+          if (!synced) {
+            try {
+              if (input.op === 'fill') {
+                document.execCommand('selectAll', false, null);
+              }
+              document.execCommand('insertText', false, input.text);
+              const afterExec = (el.innerText || '').trim();
+              if (afterExec && afterExec.includes(input.text.trim().slice(0, 24))) {
+                synced = true;
+              }
+            } catch {}
+          }
+          // 3. Last-resort direct innerText assignment for plain contenteditable nodes.
+          if (!synced) {
+            const next = input.op === 'type' ? (el.innerText || '') + input.text : input.text;
+            el.innerText = next;
+            fireChanges(input.text);
+          }
+          const nowText = (el.innerText || '').trim();
+          const wantHead = input.text.trim().slice(0, 24);
+          return {
+            fieldVerified: el.isConnected && (wantHead === '' ? nowText === '' : nowText.includes(wantHead)),
+            changed: true,
+          };
+        }
+        // CodeMirror 5 / ByteMD hidden <textarea>: dispatch native paste so CM5 updates its live document buffer.
+        if (el instanceof HTMLTextAreaElement && el.closest?.('.CodeMirror, .bytemd-editor')) {
+          attempted = true;
+          const cmEl = el.closest('.CodeMirror, .bytemd-editor');
+          const beforeCm = (cmEl.innerText || '').trim();
+          el.focus();
+          let cmSynced = false;
+          try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', input.text);
+            el.dispatchEvent(
+              new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+              })
+            );
+            const afterCm = (cmEl.innerText || '').trim();
+            if (afterCm && (afterCm !== beforeCm || afterCm.includes(input.text.trim().slice(0, 24)))) {
+              cmSynced = true;
+            }
+          } catch {}
+          if (!cmSynced) {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, input.text);
+            fireChanges(input.text);
+          }
+          return {
+            fieldVerified: el.isConnected && ((cmEl.innerText || '').includes(input.text.trim().slice(0, 24)) || el.value === input.text),
+            changed: true,
+          };
         }
         const types = [
           'text',
@@ -925,6 +1005,53 @@ export async function operate(input) {
         Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, nextValue);
         fireChanges(input.text);
         return { fieldVerified: el.isConnected && el.value === nextValue, changed: true };
+      }
+      case 'upload': {
+        if (typeof input.fileBase64 !== 'string' || !input.fileBase64 || typeof input.fileName !== 'string') {
+          throw new Error('请提供要上传的文件内容与文件名');
+        }
+        const findFileInput = (rootEl) => {
+          if (!rootEl) return null;
+          if (rootEl instanceof HTMLInputElement && rootEl.type === 'file') return rootEl;
+          const direct = rootEl.querySelector?.('input[type="file"]');
+          if (direct) return direct;
+          const lbl = rootEl.closest?.('label');
+          if (lbl) {
+            if (lbl.control instanceof HTMLInputElement && lbl.control.type === 'file') return lbl.control;
+            const inLbl = lbl.querySelector?.('input[type="file"]');
+            if (inLbl) return inLbl;
+          }
+          let cur = rootEl.parentElement;
+          for (let i = 0; i < 4 && cur; i += 1) {
+            const found = cur.querySelectorAll?.('input[type="file"]');
+            if (found && found.length === 1) return found[0];
+            cur = cur.parentElement;
+          }
+          return null;
+        };
+        const fileInput = findFileInput(el);
+        if (!fileInput) {
+          throw new Error('未在目标控件附近找到文件上传输入框 (<input type="file">)');
+        }
+        const bin = atob(input.fileBase64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        const file = new File([bytes], input.fileName, {
+          type: input.fileMime || 'application/octet-stream',
+          lastModified: Date.now(),
+        });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        attempted = true;
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        fileInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        return {
+          uploaded: true,
+          fileName: input.fileName,
+          size: bytes.length,
+          fileCount: fileInput.files?.length || 0,
+        };
       }
       case 'press': {
         if (typeof input.key !== 'string' || !input.key) throw new Error('请指定按键名称');

@@ -771,12 +771,12 @@ async function execute(m, port) {
     }
     if (
       m.args.autoObserve === true &&
-      ['click', 'doubleClick', 'hover', 'fill', 'type', 'press', 'setChecked', 'selectOption', 'scroll'].includes(
+      ['click', 'doubleClick', 'hover', 'fill', 'type', 'press', 'setChecked', 'selectOption', 'scroll', 'upload'].includes(
         m.op
       )
     ) {
       // Brief micro-tick so SPA frameworks (React/Vue/Lit) flush synchronous state updates
-      await new Promise((r) => setTimeout(r, 35));
+      await new Promise((r) => setTimeout(r, m.op === 'upload' ? 280 : 35));
       const liveTab = await chrome.tabs.get(tabId).catch(() => null);
       if (liveTab && liveTab.status !== 'loading' && liveTab.url === meta.url) {
         const fresh = await runInPage({ ...input, op: 'observe' }, tabId).catch(() => null);

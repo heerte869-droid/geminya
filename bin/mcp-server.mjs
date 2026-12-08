@@ -433,6 +433,8 @@ export const TOOLS = [
             'closeTaskTab',
             'listAllTabs',
             'attachTab',
+            'upload',
+            'reloadExtension',
             'wait',
             'batch',
           ],
@@ -452,6 +454,10 @@ export const TOOLS = [
           description: 'For selectTaskTab: whether to focus/activate the tab in Chrome (default false to avoid stealing foreground focus).',
         },
         muted: { type: 'boolean' },
+        filePath: {
+          type: 'string',
+          description: 'For action="upload": local file path (<= 680 KiB, e.g. JPG/PNG/WebP/MD/PDF) injected into the target <input type="file"> in pure background without OS file pickers.',
+        },
         steps: {
           type: 'array',
           description: 'Ordered DOM steps for action="batch" (up to 12 steps).',
