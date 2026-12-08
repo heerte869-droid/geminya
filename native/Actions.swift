@@ -111,7 +111,7 @@ extension NativeEngine {
             guard let e else { throw NativeError("invalid_params","setValue requires an elementRef") }
             let text=try textParam(p,preferred:"value",allowEmpty:true)
             try setAXValue(s,e,text,generation:generation)
-            verified=axString(e.element,kAXValueAttribute,limit:65536)==text
+            verified=waitForAXValueMatch(e.element,expected:text,generation:generation,isWeb:isInsideWebArea(e.element))
             verification=verified ? "AXValue read-back matched the requested value." : "AX accepted the value but read-back did not confirm it."
         case "selectText":
             guard let e else { throw NativeError("invalid_params","selectText requires an elementRef") }
@@ -467,17 +467,73 @@ extension NativeEngine {
         guard let text=p[preferred] as? String,(allowEmpty || !text.isEmpty),text.utf8.count<=16384,!text.unicodeScalars.contains(where:{$0.value==0}) else { throw NativeError("invalid_params","Text must be a bounded Unicode string without NUL") }
         return text
     }
+    private func isInsideWebArea(_ element:AXUIElement) -> Bool {
+        var cur:AXUIElement? = element
+        for _ in 0..<56 {
+            guard let c = cur else { break }
+            if axString(c,kAXRoleAttribute) == "AXWebArea" { return true }
+            if let p = ax(c,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
+                cur = (p as! AXUIElement)
+            } else { break }
+        }
+        return false
+    }
+    private func normalizedReadBackMatches(_ actual:String?,_ expected:String) -> Bool {
+        guard let actual else { return expected.isEmpty }
+        if actual == expected { return true }
+        // React/ProseMirror/contenteditable fields frequently maintain a trailing newline.
+        let a = actual.trimmingCharacters(in:.newlines)
+        let b = expected.trimmingCharacters(in:.newlines)
+        return a == b
+    }
+    private func waitForAXValueMatch(_ element:AXUIElement,expected:String,generation:UInt64,isWeb:Bool) -> Bool {
+        if normalizedReadBackMatches(axString(element,kAXValueAttribute,limit:65536),expected) { return true }
+        let polls = isWeb ? 6 : 2
+        for _ in 0..<polls {
+            if (try? state.check(generation)) == nil { return false }
+            Thread.sleep(forTimeInterval:0.03)
+            if normalizedReadBackMatches(axString(element,kAXValueAttribute,limit:65536),expected) { return true }
+        }
+        return false
+    }
     func setAXValue(_ s:SnapshotRecord,_ e:ElementRecord,_ text:String,generation:UInt64) throws {
         guard [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(e.role) else { throw NativeError("unsupported","setValue is limited to editable text controls") }
         var settable=DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(e.element,kAXValueAttribute as CFString,&settable) == .success,settable.boolValue else { throw NativeError("unsupported","AXValue is not settable") }
         _=try revalidate(s,element:e)
+        let inWeb = isInsideWebArea(e.element)
         try state.dispatch(generation) {
             var focusSettable = DarwinBoolean(false)
             if AXUIElementIsAttributeSettable(e.element,kAXFocusedAttribute as CFString,&focusSettable) == .success, focusSettable.boolValue {
                 _ = AXUIElementSetAttributeValue(e.element,kAXFocusedAttribute as CFString,kCFBooleanTrue)
             }
-            guard AXUIElementSetAttributeValue(e.element,kAXValueAttribute as CFString,text as CFString) == .success else { throw NativeError("delivery_failed","AX value assignment rejected") }
+            // In Chromium/Electron webviews (React, Vue, ProseMirror), replacing text via
+            // kAXSelectedTextRangeAttribute + kAXSelectedTextAttribute routes through the
+            // native editor command and dispatches real DOM `beforeinput`/`input` events so
+            // framework state stays synchronized without stealing foreground focus.
+            var appliedViaSelection = false
+            if inWeb {
+                var rangeSettable = DarwinBoolean(false)
+                var selTextSettable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(e.element,kAXSelectedTextRangeAttribute as CFString,&rangeSettable) == .success,
+                   rangeSettable.boolValue,
+                   AXUIElementIsAttributeSettable(e.element,kAXSelectedTextAttribute as CFString,&selTextSettable) == .success,
+                   selTextSettable.boolValue {
+                    let existingLen = ((axString(e.element,kAXValueAttribute,limit:65536) ?? "") as NSString).length
+                    var fullRange = CFRange(location:0,length:existingLen)
+                    if let axRange = AXValueCreate(.cfRange,&fullRange),
+                       AXUIElementSetAttributeValue(e.element,kAXSelectedTextRangeAttribute as CFString,axRange) == .success,
+                       AXUIElementSetAttributeValue(e.element,kAXSelectedTextAttribute as CFString,text as CFString) == .success {
+                        appliedViaSelection = true
+                    }
+                }
+            }
+            if !appliedViaSelection {
+                guard AXUIElementSetAttributeValue(e.element,kAXValueAttribute as CFString,text as CFString) == .success else { throw NativeError("delivery_failed","AX value assignment rejected") }
+            } else if !self.normalizedReadBackMatches(axString(e.element,kAXValueAttribute,limit:65536),text) {
+                // Fallback to direct AXValue assignment if the web editor ignored selection replacement.
+                _ = AXUIElementSetAttributeValue(e.element,kAXValueAttribute as CFString,text as CFString)
+            }
         }
     }
     func selectText(_ s:SnapshotRecord,_ e:ElementRecord,_ p:[String:Any],generation:UInt64) throws {
@@ -501,7 +557,12 @@ extension NativeEngine {
             guard let x=p["x"] as? Double,let y=p["y"] as? Double,x.isFinite,y.isFinite,x>=0,y>=0,x<s.frame.width,y<s.frame.height else { throw NativeError("invalid_params","Coordinates must be finite window-local points inside target") }
             return CGPoint(x:s.frame.minX+x,y:s.frame.minY+y)
         }
-        if let frame=element?.frame { return CGPoint(x:frame.midX,y:frame.midY) }
+        if let e=element {
+            if let live=axFrame(e.element), live.width>0, live.height>0, s.frame.intersects(live) {
+                return CGPoint(x:live.midX,y:live.midY)
+            }
+            if let frame=e.frame { return CGPoint(x:frame.midX,y:frame.midY) }
+        }
         // Only keep keyboard/wait actions anchored on the visible focused input control
         // (or existing cursor position on this window). Window-level scroll stays centered.
         if ["press","type","wait"].contains(action) {

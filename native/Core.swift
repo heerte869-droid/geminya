@@ -677,13 +677,54 @@ final class NativeEngine: @unchecked Sendable {
         if let e=element {
             guard !e.secure,!isSecure(e.element) else { throw NativeError("secure_content","Secure controls are never actionable") }
             var current:AXUIElement=t.element
+            var pathMatched = true
             for index in e.path {
-                guard let children=ax(current,kAXChildrenAttribute) as? [AXUIElement],index<children.count else { throw NativeError("stale_element","Element path changed") }
+                guard let children=ax(current,kAXChildrenAttribute) as? [AXUIElement],index<children.count else {
+                    pathMatched = false
+                    break
+                }
                 current=children[index]
             }
-            guard CFEqual(current,e.element),(axString(current,kAXRoleAttribute) ?? "")==e.role,axFingerprint(current)==e.fingerprint else { throw NativeError("stale_element","Exact element identity or semantic fingerprint changed") }
-            if let old=e.frame { guard let now=axFrame(current),sameRect(now.offsetBy(dx:-dx,dy:-dy),old) else { throw NativeError("stale_element","Element geometry changed") } }
-            guard ax(current,kAXEnabledAttribute) as? Bool != false else { throw NativeError("disabled_element","Element is disabled") }
+            if pathMatched && CFEqual(current,e.element) {
+                guard (axString(current,kAXRoleAttribute) ?? "")==e.role,axFingerprint(current)==e.fingerprint else {
+                    throw NativeError("stale_element","Exact element identity or semantic fingerprint changed")
+                }
+                if let old=e.frame {
+                    guard let now=axFrame(current) else {
+                        throw NativeError("stale_element","Element geometry changed")
+                    }
+                    let exactFrame = sameRect(now.offsetBy(dx:-dx,dy:-dy),old)
+                    // Allow vertical reflow (e.g., auto-growing textarea or streaming chat log pushing
+                    // submit/steer buttons down) when the exact live AXUIElement, role, fingerprint,
+                    // size, and horizontal column are unchanged inside the target window.
+                    let verticalReflow =
+                        abs(now.width-old.width)<1.5 && abs(now.height-old.height)<1.5 &&
+                        abs((now.minX-dx)-old.minX)<2.0 && t.frame.intersects(now)
+                    guard exactFrame || verticalReflow else {
+                        throw NativeError("stale_element","Element geometry changed")
+                    }
+                }
+                guard ax(current,kAXEnabledAttribute) as? Bool != false else { throw NativeError("disabled_element","Element is disabled") }
+            } else {
+                // Streaming UIs (e.g. Electron chat windows) frequently insert sibling nodes above
+                // bottom controls, shifting child indices in `path` while the exact live AXUIElement
+                // remains unchanged. Allow direct re-verification only when the exact live element
+                // still belongs to `t.element` and preserves its exact role, semantic fingerprint,
+                // non-secure status, and enabled state.
+                guard let owner=ax(e.element,kAXWindowAttribute),CFEqual(owner,t.element),
+                      (axString(e.element,kAXRoleAttribute) ?? "")==e.role,
+                      axFingerprint(e.element)==e.fingerprint else {
+                    throw NativeError("stale_element","Element path changed and live identity no longer matches")
+                }
+                if let old=e.frame {
+                    guard let now=axFrame(e.element),
+                          abs(now.width-old.width)<1.5,abs(now.height-old.height)<1.5,
+                          abs((now.minX-dx)-old.minX)<2.0 else {
+                        throw NativeError("stale_element","Element geometry changed")
+                    }
+                }
+                guard ax(e.element,kAXEnabledAttribute) as? Bool != false else { throw NativeError("disabled_element","Element is disabled") }
+            }
         }
         return t
     }

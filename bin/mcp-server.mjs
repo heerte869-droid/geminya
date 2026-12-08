@@ -168,7 +168,7 @@ export const TOOLS = [
     name: 'native_observe',
     title: '观察 macOS 窗口控件',
     description:
-      'Observe the Accessibility tree of a macOS application window with opaque elementRefs, roles, titles, values, frames, and optional window-bounded screenshot/OCR. Snapshots expire after 45 seconds.',
+      'Observe the Accessibility tree of a macOS application window with opaque elementRefs, roles, titles, values, frames, and optional window-bounded screenshot/OCR. Pass `interactiveOnly: true` or `roles` (e.g. ["AXTextArea","AXButton"]) to keep Electron/web snapshots tiny while still performing full-tree security scanning. Snapshots expire after 120 seconds.',
     inputSchema: {
       type: 'object',
       required: ['bundleId'],
@@ -179,6 +179,20 @@ export const TOOLS = [
         ocr: { type: 'boolean', description: 'Run Vision OCR on the observed window.' },
         maxNodes: { type: 'number' },
         maxDepth: { type: 'number' },
+        interactiveOnly: {
+          type: 'boolean',
+          description:
+            'Filter returned tree to visible interactive controls (buttons, inputs, links, tabs, menus, rows; drops unlabeled AXGroup wrappers and 1px scroll-clipped offscreen ghosts) plus AXWindow.',
+        },
+        roles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional allowlist of AX roles to return (e.g. ["AXTextArea", "AXButton"]).',
+        },
+        contains: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter across title/desc/placeholder/value for surgical lookups.',
+        },
       },
       additionalProperties: false,
     },
@@ -216,7 +230,7 @@ export const TOOLS = [
           minItems: 1,
           maxItems: 20,
           description:
-            'When action="batch", up to 20 ordered native steps chaining fresh snapshots automatically. Only step 0 may reference elementRef from the initial snapshot; later steps should use coordinates or keyboard/scroll/wait actions.',
+            'When action="batch", up to 20 ordered native steps chaining fresh snapshots automatically. Any step (including steps >= 1) may use semantic `target` ({role, title, desc, contains, index}) resolved against the fresh post-step snapshot, or coordinates/keyboard/scroll/wait.',
           items: {
             type: 'object',
             required: ['action'],
@@ -238,6 +252,18 @@ export const TOOLS = [
                 ],
               },
               elementRef: { type: 'string' },
+              target: {
+                type: 'object',
+                description: 'Semantic control selector resolved against the fresh snapshot (eliminates nXXX drift in streaming UIs).',
+                properties: {
+                  role: { type: 'string' },
+                  title: { type: 'string' },
+                  desc: { type: 'string' },
+                  contains: { type: 'string' },
+                  index: { type: 'number' },
+                },
+                additionalProperties: false,
+              },
               x: { type: 'number' },
               y: { type: 'number' },
               toX: { type: 'number' },
@@ -257,6 +283,27 @@ export const TOOLS = [
           },
         },
         elementRef: { type: 'string' },
+        target: {
+          type: 'object',
+          description: 'Semantic control selector ({role, title, desc, contains, index}) resolved against the snapshot.',
+          properties: {
+            role: { type: 'string' },
+            title: { type: 'string' },
+            desc: { type: 'string' },
+            contains: { type: 'string' },
+            index: { type: 'number' },
+          },
+          additionalProperties: false,
+        },
+        interactiveOnly: {
+          type: 'boolean',
+          description: 'Filter returned post-action snapshot tree to interactive controls.',
+        },
+        roles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional allowlist of AX roles for the returned post-action snapshot.',
+        },
         x: { type: 'number' },
         y: { type: 'number' },
         toX: { type: 'number' },
@@ -292,6 +339,8 @@ export const TOOLS = [
           description: 'Ordered sequence of up to 16 button names to click continuously in one call.',
         },
         windowId: { type: 'number' },
+        maxDepth: { type: 'number', description: 'Optional AX traversal depth (default 56, max 64; covers deep Electron webviews).' },
+        interactiveOnly: { type: 'boolean', description: 'Filter returned post-click snapshot to interactive controls.' },
       },
       additionalProperties: false,
     },
@@ -400,7 +449,7 @@ export const TOOLS = [
         targetTabId: { type: 'string' },
         focus: {
           type: 'boolean',
-          description: 'For selectTaskTab: whether to focus/activate the tab in Chrome (default true).',
+          description: 'For selectTaskTab: whether to focus/activate the tab in Chrome (default false to avoid stealing foreground focus).',
         },
         muted: { type: 'boolean' },
         steps: {
