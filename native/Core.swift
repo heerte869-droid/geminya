@@ -489,8 +489,40 @@ final class NativeEngine: @unchecked Sendable {
     }
     func runningApp(_ bundle:String) throws -> NSRunningApplication {
         try safeBundle(bundle, mode: permissionMode)
-        guard let app=NSRunningApplication.runningApplications(withBundleIdentifier:bundle).first,!app.isTerminated else { throw NativeError("app_not_running","Requested application is not running") }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier:bundle).filter { !$0.isTerminated }
+        guard let app = running.first(where: { $0.activationPolicy == .regular }) ?? running.first else {
+            throw NativeError("app_not_running","Requested application is not running")
+        }
         return app
+    }
+    func discoverAXWindows(_ root:AXUIElement) -> (windows:[AXUIElement], status:AXError) {
+        var result:[AXUIElement] = []
+        var seen = AXIdentitySet()
+        func addWindow(_ el:AXUIElement) {
+            guard seen.insert(el) else { return }
+            result.append(el)
+        }
+        var windowValue:CFTypeRef?
+        let windowStatus = AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &windowValue)
+        if let list = windowValue as? [AXUIElement] {
+            for w in list { addWindow(w) }
+        }
+        // Some Electron / Catalyst / cross-Space macOS apps (e.g. ChatGPT / Codex) return an empty
+        // kAXWindowsAttribute array while still exposing their live AXWindow elements under
+        // kAXChildrenAttribute / kAXMainWindowAttribute / kAXFocusedWindowAttribute.
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            if let ref = ax(root, attr), CFGetTypeID(ref) == AXUIElementGetTypeID() {
+                let el = ref as! AXUIElement
+                if axString(el, kAXRoleAttribute) == kAXWindowRole { addWindow(el) }
+            }
+        }
+        if let children = ax(root, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in children.prefix(128) {
+                if axString(child, kAXRoleAttribute) == kAXWindowRole { addWindow(child) }
+            }
+        }
+        let effectiveStatus:AXError = !result.isEmpty ? .success : windowStatus
+        return (result, effectiveStatus)
     }
     func requireAX() throws { guard AXIsProcessTrusted() else { throw NativeError("permission_denied","Accessibility permission is not granted; use the user settings flow") } }
     func apps() -> [String:Any] {
@@ -553,10 +585,9 @@ final class NativeEngine: @unchecked Sendable {
     func windows(_ bundle:String,denied:[String]=[]) throws -> [String:Any] {
         let app=try runningApp(bundle); try requireAX()
         let root=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(root,0.8)
-        var windowValue:CFTypeRef?
-        let windowStatus=AXUIElementCopyAttributeValue(root,kAXWindowsAttribute as CFString,&windowValue)
-        guard windowStatus == .success || windowStatus == .noValue else {throw NativeError("window_discovery_unavailable","Application windows are not accessible yet (AX code \(windowStatus.rawValue))")}
-        let ws=windowValue as? [AXUIElement] ?? []
+        let discovered=discoverAXWindows(root)
+        guard discovered.status == .success || discovered.status == .noValue else {throw NativeError("window_discovery_unavailable","Application windows are not accessible yet (AX code \(discovered.status.rawValue))")}
+        let ws=discovered.windows
         let cg=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
         var result:[[String:Any]]=[],rejected:[String]=[],unmatched:[[String:Any]]=[]
         for w in ws.prefix(128) {
@@ -621,7 +652,7 @@ final class NativeEngine: @unchecked Sendable {
         }
         try requireAX()
         let root=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(root,0.8)
-        let ws=ax(root,kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let ws=discoverAXWindows(root).windows
         let cg=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
         var candidates:[WindowTarget]=[]
         for w in ws {
@@ -817,8 +848,13 @@ final class NativeEngine: @unchecked Sendable {
         let box=Box()
         Task {
             do {
-                let content=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
-                guard let window=content.windows.first(where:{$0.windowID==s.windowID && $0.owningApplication?.processID==s.pid}),sameRect(window.frame,s.frame) else { throw NativeError("window_unavailable","No exact on-screen capture window; Stage Manager/minimized representations are refused") }
+                let onScreenContent=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
+                var matchedWindow=onScreenContent.windows.first(where:{$0.windowID==s.windowID && $0.owningApplication?.processID==s.pid && sameRect($0.frame,s.frame)})
+                if matchedWindow == nil {
+                    let allContent=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:false)
+                    matchedWindow=allContent.windows.first(where:{$0.windowID==s.windowID && $0.owningApplication?.processID==s.pid && sameRect($0.frame,s.frame)})
+                }
+                guard let window=matchedWindow else { throw NativeError("window_unavailable","No exact capture window; Stage Manager/minimized representations are refused") }
                 let filter=SCContentFilter(desktopIndependentWindow:window)
                 let config=SCStreamConfiguration()
                 let scale=min(2.0,2048.0/max(s.frame.width,s.frame.height))

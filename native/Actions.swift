@@ -191,6 +191,7 @@ extension NativeEngine {
             let isNativeButton = targetRole.map { [kAXButtonRole,kAXCheckBoxRole,kAXRadioButtonRole,kAXMenuItemRole,kAXPopUpButtonRole].contains($0) } ?? false
             let explicitCoords = (p["x"] != nil || p["y"] != nil) && e == nil
             let hasWindowMain:Bool = {
+                if (ax(t.element,kAXMainAttribute) as? Bool == true) || (ax(t.element,kAXFocusedAttribute) as? Bool == true) { return true }
                 let root = AXUIElementCreateApplication(s.pid)
                 guard let w = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute) else { return false }
                 return CFEqual(w,t.element)
