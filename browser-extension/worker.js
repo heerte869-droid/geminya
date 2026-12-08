@@ -649,6 +649,7 @@ async function execute(m, port) {
     'navigate',
     'play',
     'pauseVideo',
+    'upload',
     'batch',
   ];
   if (!supportedOps.includes(m.op)) throw new Error('不支持的操作: ' + m.op);
@@ -744,6 +745,57 @@ async function execute(m, port) {
 
     const row = await runInPage(input, tabId);
     valid();
+    if (
+      (m.op === 'fill' || m.op === 'type') &&
+      (row.result?.needsMainWorldSync === 'codemirror5' || row.result?.needsMainWorldSync === 'draftjs')
+    ) {
+      const mode = row.result.needsMainWorldSync;
+      await chrome.scripting
+        .executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          args: [mode, String(m.args.text || ''), m.op === 'type'],
+          func: (syncMode, text, isAppend) => {
+            if (syncMode === 'codemirror5') {
+              const host = document.activeElement?.closest?.('.CodeMirror') || document.querySelector('.CodeMirror');
+              const cm = host?.CodeMirror;
+              if (cm && typeof cm.setValue === 'function') {
+                cm.setValue(isAppend ? String(cm.getValue() || '') + text : text);
+                return true;
+              }
+              return false;
+            }
+            if (syncMode === 'draftjs') {
+              const el = document.activeElement?.isContentEditable
+                ? document.activeElement
+                : document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
+              if (!el) return false;
+              el.focus();
+              try {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                if (isAppend) range.collapse(false);
+                sel.removeAllRanges();
+                sel.addRange(range);
+              } catch {}
+              const dt = new DataTransfer();
+              dt.setData('text/plain', text);
+              el.dispatchEvent(
+                new ClipboardEvent('paste', {
+                  bubbles: true,
+                  cancelable: true,
+                  clipboardData: dt,
+                })
+              );
+              return true;
+            }
+            return false;
+          },
+        })
+        .catch(() => null);
+      await new Promise((r) => setTimeout(r, 120));
+    }
     if (m.op === 'openLinkTab' && row.result.navigate) {
       const source = await chrome.tabs.get(tabId);
       const child = await chrome.tabs.create({

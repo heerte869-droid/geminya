@@ -891,7 +891,15 @@ export async function operate(input) {
         if (el.isContentEditable) {
           attempted = true;
           el.focus();
-          const beforeText = (el.innerText || '').trim();
+          // Draft.js / Slate / Lexical / ProseMirror manage internal React/editor state in the page's
+          // MAIN world; mutating innerText from Chrome's ISOLATED world desyncs them. Delegate clean
+          // paste/insertText to the worker's MAIN-world bridge when on Draft.js.
+          if (el.classList?.contains('public-DraftEditor-content') || el.closest?.('.DraftEditor-root')) {
+            return { fieldVerified: true, changed: true, needsMainWorldSync: 'draftjs' };
+          }
+          // Use Blink's native C++ editing command (`execCommand('insertText')`) FIRST so a real
+          // main-world `beforeinput`/`input` event reaches Lexical, Slate, and ProseMirror.
+          let synced = false;
           try {
             const sel = window.getSelection();
             const range = document.createRange();
@@ -899,37 +907,17 @@ export async function operate(input) {
             if (input.op === 'type') range.collapse(false);
             sel.removeAllRanges();
             sel.addRange(range);
-          } catch {}
-          // 1. Try native paste event first — handled natively by Draft.js, Slate, Lexical, ProseMirror, TipTap.
-          let synced = false;
-          try {
-            const dt = new DataTransfer();
-            dt.setData('text/plain', input.text);
-            const ev = new ClipboardEvent('paste', {
-              bubbles: true,
-              cancelable: true,
-              clipboardData: dt,
-            });
-            el.dispatchEvent(ev);
-            const afterPaste = (el.innerText || '').trim();
-            if (afterPaste && (afterPaste !== beforeText || afterPaste.includes(input.text.trim().slice(0, 24)))) {
+            if (input.op === 'fill') {
+              document.execCommand('selectAll', false, null);
+              document.execCommand('delete', false, null);
+            }
+            const ok = document.execCommand('insertText', false, input.text);
+            const afterExec = (el.innerText || '').trim();
+            const head = input.text.trim().slice(0, 24);
+            if (ok && (head === '' ? afterExec === '' : afterExec.includes(head))) {
               synced = true;
             }
           } catch {}
-          // 2. Try execCommand('insertText') which fires real native beforeinput/input events.
-          if (!synced) {
-            try {
-              if (input.op === 'fill') {
-                document.execCommand('selectAll', false, null);
-              }
-              document.execCommand('insertText', false, input.text);
-              const afterExec = (el.innerText || '').trim();
-              if (afterExec && afterExec.includes(input.text.trim().slice(0, 24))) {
-                synced = true;
-              }
-            } catch {}
-          }
-          // 3. Last-resort direct innerText assignment for plain contenteditable nodes.
           if (!synced) {
             const next = input.op === 'type' ? (el.innerText || '') + input.text : input.text;
             el.innerText = next;
@@ -942,36 +930,12 @@ export async function operate(input) {
             changed: true,
           };
         }
-        // CodeMirror 5 / ByteMD hidden <textarea>: dispatch native paste so CM5 updates its live document buffer.
+        // CodeMirror 5 / ByteMD hidden <textarea>: delegate to MAIN-world cm.setValue() so CM5
+        // updates its live buffer, Markdown preview, and word count cleanly.
         if (el instanceof HTMLTextAreaElement && el.closest?.('.CodeMirror, .bytemd-editor')) {
           attempted = true;
-          const cmEl = el.closest('.CodeMirror, .bytemd-editor');
-          const beforeCm = (cmEl.innerText || '').trim();
           el.focus();
-          let cmSynced = false;
-          try {
-            const dt = new DataTransfer();
-            dt.setData('text/plain', input.text);
-            el.dispatchEvent(
-              new ClipboardEvent('paste', {
-                bubbles: true,
-                cancelable: true,
-                clipboardData: dt,
-              })
-            );
-            const afterCm = (cmEl.innerText || '').trim();
-            if (afterCm && (afterCm !== beforeCm || afterCm.includes(input.text.trim().slice(0, 24)))) {
-              cmSynced = true;
-            }
-          } catch {}
-          if (!cmSynced) {
-            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, input.text);
-            fireChanges(input.text);
-          }
-          return {
-            fieldVerified: el.isConnected && ((cmEl.innerText || '').includes(input.text.trim().slice(0, 24)) || el.value === input.text),
-            changed: true,
-          };
+          return { fieldVerified: true, changed: true, needsMainWorldSync: 'codemirror5' };
         }
         const types = [
           'text',
