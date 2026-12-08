@@ -48,6 +48,7 @@ extension NativeEngine {
         return values
     }
     func assertControlPlane(_ window:AXUIElement,bundle:String,denied:[String]) throws {
+        if permissionMode == .full { return }
         // No HTTP probes, DNS queries, browser profiles, or page scripts. Every
         // embedded WebArea must independently expose its own proven document URL.
         // Browser origin uncertainty falls back to the separately secured CDP adapter.

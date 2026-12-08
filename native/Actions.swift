@@ -6,7 +6,7 @@ import QuartzCore
 extension NativeEngine {
     func validatedSnapshot(_ p:[String:Any],generation:UInt64) throws -> (SnapshotRecord,WindowTarget,ElementRecord?) {
         try state.check(generation)
-        let bundle=try str(p,"bundleId",max:255);try safeBundle(bundle)
+        let bundle=try str(p,"bundleId",max:255);try safeBundle(bundle, mode: permissionMode)
         var snapshot=try cache.get(str(p,"snapshotId",max:128),bundle:bundle,generation:generation)
         snapshot.deniedOrigins=Array(Set(snapshot.deniedOrigins + (try deniedOrigins(p))))
         let element:ElementRecord?

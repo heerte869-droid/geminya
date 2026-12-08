@@ -15,7 +15,8 @@ import {
   validateAction,
 } from '../lib/security.js';
 
-test('assertSafeTarget blocks security, terminal, and controller apps', () => {
+test('assertSafeTarget enforces standard, elevated, and full permission tiers', () => {
+  // Tier 1: standard (default) blocks terminals, settings, AI apps, credentials, and host control-plane
   for (const denied of [
     'com.apple.Terminal',
     'com.googlecode.iterm2',
@@ -26,13 +27,59 @@ test('assertSafeTarget blocks security, terminal, and controller apps', () => {
     'com.google.antigravity',
     'local.antigravity.starlight-cursor.helper',
     'com.deepseek.dsh',
+    'com.openai.chat',
+    'com.openai.codex',
     'com.apple.security.agent',
   ]) {
-    assert.throws(() => assertSafeTarget(denied), { code: 'target_denied' }, `Expected ${denied} to be denied`);
+    assert.throws(() => assertSafeTarget(denied), { code: 'target_denied' }, `Expected ${denied} to be denied in standard`);
+    assert.throws(() => assertSafeTarget(denied, 'standard'), { code: 'target_denied' });
   }
   for (const allowed of ['com.apple.calculator', 'com.apple.TextEdit', 'com.google.Chrome']) {
     assert.equal(assertSafeTarget(allowed), allowed);
   }
+
+  // Tier 2: elevated allows AI apps, terminals, and System Settings, while still blocking credentials & host
+  for (const elevatedAllowed of [
+    'com.apple.Terminal',
+    'com.googlecode.iterm2',
+    'dev.warp.Warp-Stable',
+    'com.apple.systempreferences',
+    'com.apple.SystemSettings',
+    'com.openai.codex',
+    'com.openai.chat',
+    'com.deepseek.dsh',
+    'com.anthropic.claudefordesktop',
+  ]) {
+    assert.equal(assertSafeTarget(elevatedAllowed, 'elevated'), elevatedAllowed);
+  }
+  for (const stillDenied of [
+    'com.1password.1password',
+    'com.apple.keychainaccess',
+    'com.apple.security.agent',
+    'com.google.antigravity',
+    'local.antigravity.starlight-cursor.helper',
+  ]) {
+    assert.throws(
+      () => assertSafeTarget(stillDenied, 'elevated'),
+      { code: 'target_denied' },
+      `Expected ${stillDenied} to remain denied in elevated`
+    );
+  }
+
+  // Tier 3: full allows all valid macOS app bundleIds
+  for (const fullAllowed of [
+    'com.apple.Terminal',
+    'com.openai.codex',
+    'com.1password.1password',
+    'com.apple.keychainaccess',
+    'com.google.antigravity',
+  ]) {
+    assert.equal(assertSafeTarget(fullAllowed, 'full'), fullAllowed);
+  }
+
+  assert.throws(() => assertSafeTarget('com.apple.TextEdit', 'invalid'), {
+    code: 'invalid_permission_mode',
+  });
 });
 
 test('validateAction enforces schema, authority exclusion, and bounds', () => {

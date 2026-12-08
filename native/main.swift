@@ -102,7 +102,7 @@ func process(_ request:[String:Any]) {
             var result:[String:Any]
             if ["apps.list","apps.find","windows.list","observe","app.open","action"].contains(method) {
                 try engine.state.check(admittedGeneration)
-                if let bundle=params["bundleId"] as? String {try safeBundle(bundle)}
+                if let bundle=params["bundleId"] as? String {try safeBundle(bundle, mode: engine.permissionMode)}
             }
             switch method {
             case "status":result=engine.status()
@@ -111,9 +111,10 @@ func process(_ request:[String:Any]) {
                 try engine.state.checkGeneration(admittedGeneration)
                 guard sessionAvailability.available() else {throw NativeError("session_inactive","Console session is locked, inactive or asleep")}
                 engine.privateInput.enabled=params["privateSkyLight"] as? Bool == true
+                engine.permissionMode=try parsePermissionMode(params["permissionMode"])
                 let escapeStopAvailable=engine.startInterruptMonitor()
                 try engine.state.resume(expected:admittedGeneration,automatic:true)
-                result=["paused":false,"escapeStopAvailable":escapeStopAvailable,"privateInput":engine.privateInput.info()]
+                result=["paused":false,"escapeStopAvailable":escapeStopAvailable,"privateInput":engine.privateInput.info(),"permissionMode":engine.permissionMode.rawValue]
             case "resume":
                 guard params["userInitiated"] as? Bool == true else {throw NativeError("user_required","Resume is available only from the trusted user settings flow")}
                 try engine.state.checkGeneration(admittedGeneration)
@@ -150,6 +151,11 @@ func process(_ request:[String:Any]) {
                 guard params["userInitiated"] as? Bool == true,let enabled=params["privateSkyLight"] as? Bool else {throw NativeError("user_required","Private input configuration requires a trusted user command")}
                 guard admittedGeneration==engine.state.generation else {throw NativeError("cancelled","Newer stop invalidated input configuration")}
                 engine.privateInput.enabled=enabled;result=engine.privateInput.info()
+            case "policy.configure":
+                guard params["userInitiated"] as? Bool == true else {throw NativeError("user_required","Permission mode configuration requires a trusted user command")}
+                guard admittedGeneration==engine.state.generation else {throw NativeError("cancelled","Newer stop invalidated policy configuration")}
+                engine.permissionMode=try parsePermissionMode(params["permissionMode"])
+                result=["permissionMode":engine.permissionMode.rawValue]
             case "browser.taskPlacement":
                 try engine.state.check(admittedGeneration)
                 result=DispatchQueue.main.sync {backgroundPlaybackLayout()}

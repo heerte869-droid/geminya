@@ -560,6 +560,11 @@ html, body {
   color: var(--warn);
   border-color: rgba(217, 119, 6, 0.35);
 }
+.mini-tag.danger {
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--danger);
+  border-color: rgba(220, 38, 38, 0.38);
+}
 .info-drawer {
   padding: 10px 12px;
   border-radius: 10px;

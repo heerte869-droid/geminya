@@ -210,6 +210,24 @@ function renderState(next) {
   el('screenshotsToggle').checked = cfg.screenshots !== false;
   el('skylightToggle').checked = cfg.privateSkyLight === true;
 
+  // Permission mode 3-tier segmented control
+  const permMode = cfg.permissionMode || 'standard';
+  for (const btn of document.querySelectorAll('[data-perm-mode]')) {
+    btn.classList.toggle('active', btn.dataset.permMode === permMode);
+  }
+  const permTag = el('permModeTag');
+  const permHint = el('permModeHint');
+  if (permTag && permHint) {
+    const meta = {
+      standard: ['mini-tag ok', '普通 · 默认', '拦截终端、系统设置、AI 应用、密码管理器与宿主控制面'],
+      elevated: ['mini-tag warn', '进阶 · AI/终端/设置', '已放行 AI 应用（如 Codex/ChatGPT）、终端与系统设置；仍保护密码与宿主'],
+      full: ['mini-tag danger', '完全允许 · 高权限', '已放开插件层全部应用拦截（仅保留 macOS 系统级安全限制）'],
+    }[permMode] || ['mini-tag ok', '普通 · 默认', ''];
+    permTag.className = meta[0];
+    permTag.textContent = meta[1];
+    permHint.textContent = meta[2];
+  }
+
   // SkyLight live hardware compatibility tag & diagnostics
   const pi = state.native?.privateInput;
   const skyTag = el('skylightSupportTag');
@@ -464,6 +482,9 @@ function wireUI() {
   el('skylightToggle').addEventListener('change', (e) => {
     commitSettings({ privateSkyLight: e.target.checked });
   });
+  for (const btn of document.querySelectorAll('[data-perm-mode]')) {
+    btn.addEventListener('click', () => commitSettings({ permissionMode: btn.dataset.permMode }));
+  }
 
   // Info (i) explanation buttons
   for (const btn of document.querySelectorAll('.info-btn[data-info]')) {

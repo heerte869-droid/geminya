@@ -237,6 +237,28 @@ const html = `<!doctype html>
       <div><strong>安全边界：</strong>修改即时同步到原生引擎无需重启；严格校验目标窗口与物理鼠标未变动，自动屏蔽密码框与敏感控件，永不回退全局抢焦点输入。</div>
       <div id="skylightDiagLine" class="info-diag">本机状态：等待检测原生引擎…</div>
     </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-info">
+        <span class="ctrl-label-row">
+          <span class="ctrl-label">应用控制权限模式</span>
+          <button type="button" class="info-btn" data-info="infoPermissionMode" aria-expanded="false" aria-controls="infoPermissionMode" title="查看说明">i</button>
+          <span id="permModeTag" class="mini-tag ok">普通 · 默认</span>
+        </span>
+        <span id="permModeHint" class="ctrl-hint">普通拦截终端/系统设置/AI 应用；进阶额外放行它们；完全允许放开全部应用</span>
+      </div>
+      <div class="seg">
+        <button type="button" class="seg-btn" data-perm-mode="standard">普通</button>
+        <button type="button" class="seg-btn" data-perm-mode="elevated">进阶</button>
+        <button type="button" class="seg-btn" data-perm-mode="full">完全允许</button>
+      </div>
+    </div>
+    <div id="infoPermissionMode" class="info-drawer" hidden>
+      <div><strong>普通（默认）：</strong>保持最严保护，拦截终端（Terminal / iTerm / Warp / Ghostty）、系统设置、AI 桌面客户端（Codex / ChatGPT / DeepSeek）、钥匙串/密码管理器与宿主控制面。</div>
+      <div><strong>进阶（开发者）：</strong>额外允许操作 <strong>AI 桌面应用（如 Codex / ChatGPT）、终端与系统设置</strong>；仍保护密码管理器、钥匙串、系统安全授权窗口与 Antigravity 宿主自身。</div>
+      <div><strong>完全允许（高权限）：</strong>放开插件层的应用黑名单与控制面限制，允许观察与操作所有 macOS 应用（macOS 系统层 TCC 与密码框保护仍由操作系统强制执行）。</div>
+      <div><strong>安全保证：</strong>该设置仅限你在本面板中手动切换，AI 工具调用无法自行提权，切换即时同步到原生引擎并持久化生效。</div>
+    </div>
   </section>
 
   <section class="card">

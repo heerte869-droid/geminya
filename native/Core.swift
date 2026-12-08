@@ -48,11 +48,38 @@ func str(_ p: [String: Any], _ key: String, max: Int = 8192) throws -> String {
     guard let s = p[key] as? String, !s.isEmpty, s.utf8.count <= max else { throw NativeError("invalid_params", "Missing or invalid \(key)") }
     return s
 }
-func safeBundle(_ id: String) throws {
+enum PermissionMode: String {
+    case standard
+    case elevated
+    case full
+}
+func parsePermissionMode(_ raw: Any?) throws -> PermissionMode {
+    guard let raw else { return .standard }
+    guard let s = raw as? String, let parsed = PermissionMode(rawValue: s) else {
+        throw NativeError("invalid_params", "permissionMode must be standard, elevated, or full")
+    }
+    return parsed
+}
+func safeBundle(_ id: String, mode: PermissionMode = .standard) throws {
     let v = id.lowercased()
-    let denied = ["terminal","iterm","warp","ghostty","alacritty","kitty","password","keychain","securityagent","systempreferences","systemsettings","loginwindow","authorizationhost","whale-computer","whalecomputer","starlight-cursor","starlight-helper","antigravity","deepseek","chatgpt","codex"]
-    guard id.count <= 255, id.contains("."), !denied.contains(where: { v.contains($0) }) else {
-        throw NativeError("forbidden_target", "Credential, security, terminal, and control-plane apps cannot be observed or controlled")
+    guard id.count <= 255, id.contains(".") else {
+        throw NativeError("forbidden_target", "Invalid application bundle identity")
+    }
+    if mode == .full { return }
+    let coreDenied = ["password","keychain","securityagent","loginwindow","authorizationhost","1password","onepassword","bitwarden","lastpass","com.apple.security","whale-computer","whalecomputer","starlight-cursor","starlight-helper","antigravity"]
+    if coreDenied.contains(where: { v.contains($0) }) {
+        throw NativeError(
+            "forbidden_target",
+            mode == .elevated
+                ? "Credential, security, and host control-plane apps remain protected in elevated mode. Switch to full mode in Starlight Cursor Studio if explicitly intended."
+                : "Credential, security, terminal, and control-plane apps cannot be observed or controlled in standard mode"
+        )
+    }
+    if mode == .standard {
+        let elevatedAllowed = ["terminal","iterm","warp","ghostty","alacritty","kitty","wezterm","systempreferences","systemsettings","systemuiserver","controlcenter","deepseek","chatgpt","codex","claudefordesktop"]
+        if elevatedAllowed.contains(where: { v.contains($0) }) {
+            throw NativeError("forbidden_target", "Terminal, System Settings, and AI apps are blocked in standard mode. Switch to elevated or full permission mode in Starlight Cursor Studio.")
+        }
     }
 }
 final class SafetyState: @unchecked Sendable {
@@ -431,6 +458,7 @@ final class NativeEngine: @unchecked Sendable {
     let state=SafetyState()
     let cache=SnapshotStore()
     let privateInput=SkyLightBridge()
+    var permissionMode: PermissionMode = .standard
     var overlay: WhaleOverlay?
     // Written and read only by the native serial operation worker. Speed
     // mode never waits for the AppKit overlay or its visibility probes.
@@ -453,13 +481,14 @@ final class NativeEngine: @unchecked Sendable {
     func status() -> [String:Any] {
         let display: [String:Any] = Thread.isMainThread ? (overlay?.diagnostics ?? [:]) : DispatchQueue.main.sync {overlay?.diagnostics ?? [:]}
         return ["protocol":1,"version":"1.0.0","product":"starlight-cursor","permissions":permissions(),"paused":state.paused,"userStopped":state.isUserStopped,"generation":state.generation,
+         "permissionMode":permissionMode.rawValue,
          "privateInput":privateInput.info(),"overlayDiagnostics":display,
          "cursor":CursorCapability.descriptor,
          "capabilities":["accessibility":true,"windowCapture":true,"ocr":true,"unicode":true,"overlay":true,"foregroundInput":true,"strictBackground":"AX-first; optional PID/window SkyLight","privateSkyLight":privateInput.available,"recordReplay":false,"remoteControl":false],
          "warnings":["Capabilities describe implemented routes, not granted permission or verified application support.","Private input is optional, requires user enablement, and has not been validated in every application; never falls back to global HID."]]
     }
     func runningApp(_ bundle:String) throws -> NSRunningApplication {
-        try safeBundle(bundle)
+        try safeBundle(bundle, mode: permissionMode)
         guard let app=NSRunningApplication.runningApplications(withBundleIdentifier:bundle).first,!app.isTerminated else { throw NativeError("app_not_running","Requested application is not running") }
         return app
     }
@@ -484,7 +513,7 @@ final class NativeEngine: @unchecked Sendable {
         }
         var seen=Set<String>(),rows:[[String:Any]]=[]
         for url in urls.prefix(1500) {
-            guard let bundle=Bundle(url:url),let id=bundle.bundleIdentifier,(try? safeBundle(id)) != nil,!seen.contains(id) else {continue}
+            guard let bundle=Bundle(url:url),let id=bundle.bundleIdentifier,(try? safeBundle(id, mode: permissionMode)) != nil,!seen.contains(id) else {continue}
             let name=(bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String) ?? (bundle.localizedInfoDictionary?["CFBundleName"] as? String) ?? (bundle.infoDictionary?["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent
             guard id==query || name.localizedCaseInsensitiveContains(query) || url.deletingPathExtension().lastPathComponent.localizedCaseInsensitiveContains(query) else {continue}
             seen.insert(id)
@@ -496,7 +525,7 @@ final class NativeEngine: @unchecked Sendable {
         return ["apps":rows]
     }
     func openApplication(_ bundle:String,generation:UInt64) throws -> [String:Any] {
-        try safeBundle(bundle);try state.check(generation)
+        try safeBundle(bundle, mode: permissionMode);try state.check(generation)
         if let app=NSRunningApplication.runningApplications(withBundleIdentifier:bundle).first,!app.isTerminated {
             return ["bundleId":bundle,"pid":Int(app.processIdentifier),"opened":false,"running":true,"activationRequested":false]
         }
@@ -576,7 +605,7 @@ final class NativeEngine: @unchecked Sendable {
         return candidate.0
     }
     func target(_ bundle:String,_ requested:CGWindowID?) throws -> WindowTarget {
-        try safeBundle(bundle)
+        try safeBundle(bundle, mode: permissionMode)
         let app:NSRunningApplication
         if let requested {
             var owner=applicationOwningWindow(requested,bundle:bundle)
@@ -926,8 +955,16 @@ func coreSelfTest() throws -> [String:Any] {
     try expect(!sameRect(CGRect(x:1,y:2,width:3,height:4),CGRect(x:2,y:2,width:3,height:4)),"geometry invalidation")
     try expect(try boundedInt(42,1,0,100)==42,"bounded integer")
     do { _=try boundedInt(true,1,0,100); throw NativeError("self_test_failed","boolean accepted") } catch let e as NativeError { try expect(e.code=="invalid_params","boolean integer refusal") }
-    do { try safeBundle("com.apple.Terminal"); throw NativeError("self_test_failed","terminal accepted") } catch let e as NativeError { try expect(e.code=="forbidden_target","target denylist") }
+    do { try safeBundle("com.apple.Terminal"); throw NativeError("self_test_failed","terminal accepted in standard") } catch let e as NativeError { try expect(e.code=="forbidden_target","standard denylist terminal") }
+    do { try safeBundle("com.openai.codex"); throw NativeError("self_test_failed","codex accepted in standard") } catch let e as NativeError { try expect(e.code=="forbidden_target","standard denylist codex") }
     try safeBundle("com.apple.TextEdit"); passed+=1
+    try safeBundle("com.apple.Terminal", mode: .elevated); passed+=1
+    try safeBundle("com.openai.codex", mode: .elevated); passed+=1
+    try safeBundle("com.apple.systempreferences", mode: .elevated); passed+=1
+    do { try safeBundle("com.1password.1password", mode: .elevated); throw NativeError("self_test_failed","1password accepted in elevated") } catch let e as NativeError { try expect(e.code=="forbidden_target","elevated denylist credential") }
+    do { try safeBundle("com.google.antigravity", mode: .elevated); throw NativeError("self_test_failed","antigravity accepted in elevated") } catch let e as NativeError { try expect(e.code=="forbidden_target","elevated denylist host") }
+    try safeBundle("com.1password.1password", mode: .full); passed+=1
+    try safeBundle("com.google.antigravity", mode: .full); passed+=1
     try expect(try KeyChord.parse("CMD+SHIFT+A").code==0,"bounded key parser")
     do { _=try KeyChord.parse("cmd+F25"); throw NativeError("self_test_failed","unknown key accepted") } catch let e as NativeError { try expect(e.code=="unsupported","unknown key refusal") }
     let state=SafetyState();try expect(state.paused,"paused by default");try state.resume();let generation=state.generation;try state.check(generation);passed+=1

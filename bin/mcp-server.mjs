@@ -484,6 +484,7 @@ export const TOOLS = [
       properties: {
         enabled: { type: 'boolean' },
         mode: { type: 'string', enum: ['auto', 'preserve', 'foreground'] },
+        permissionMode: { type: 'string', enum: ['standard', 'elevated', 'full'] },
         screenshots: { type: 'boolean' },
         privateSkyLight: { type: 'boolean' },
         browserEndpoint: { type: 'string' },
