@@ -19,6 +19,7 @@ const requiredFiles = [
   'browser-extension/worker.js',
   'browser-extension/page.js',
   'browser-extension/cursor-layer.js',
+  'rules/AGENTS.md',
   'skills/starlight-cursor/SKILL.md',
 ];
 

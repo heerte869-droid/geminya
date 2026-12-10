@@ -23,6 +23,7 @@ const ITEMS = [
   'lib',
   'native',
   'node_modules',
+  'rules',
   'scripts',
   'skills',
   'ui',

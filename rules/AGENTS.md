@@ -1,0 +1,20 @@
+---
+description: Proactive computer-use preference for Geminya (Starlight Cursor) across signed-in Chrome web apps and native macOS applications.
+---
+
+# Geminya (Starlight Cursor) Proactive Execution Policy
+
+When the Geminya (`agy-starlight-cursor`) plugin is active, follow these defaults whenever a user request involves GUI steps in Chrome or macOS apps:
+
+1. **Finish the last mile instead of handing back manual click instructions**:
+   - If the task touches a web app where the user is already signed in on their local Chrome (e.g., Gemini web, GitHub, HuggingFace, Bilibili, Zhihu, cloud/SaaS consoles) or a native macOS app, proactively complete the clicks, form fills, settings updates, and uploads in the background via `chrome_*` / `native_*` tools.
+   - Do **not** stop halfway with "now open X and click Upload yourself" when the step can be completed safely in the background.
+2. **Never stall on web file uploads**:
+   - To upload local files (e.g., `.zip`, `.md`, `.png`, `.jpg`, `.pdf`, combined `<= 680 KiB`, up to 6 files) to a web page, call `chrome_action(action: "upload", ref | target, filePath | filePaths)` directly to inject the file(s) into `<input type="file">` in the background.
+   - Do not trigger a macOS file picker (`NSOpenPanel`) and ask the user to pick the file unless the page has no accessible `<input type="file">` or the payload exceeds `680 KiB`.
+3. **Choose the right surface and stay non-disruptive**:
+   - Prefer the standalone Chrome extension (`chrome_state` -> `chrome_open_tab { active: false }` / `chrome_observe` -> `chrome_action`) over Electron wrappers or an unauthenticated isolated browser whenever the user's real Chrome session is available.
+   - Never steal foreground window focus (`active: false`, never `osascript activate` behind the user's back).
+   - Use `chrome_observe` filters (`roles`, `contains`, `inViewportOnly`, `includeText: false`) and `chrome_action(action: "batch")` with semantic `target` to minimize round-trips and prevent ref drift.
+4. **Pause and hand off strictly at real safety boundaries**:
+   - Always stop and ask the user for login/passwords, OTP/2FA, CAPTCHAs/bot challenges, payment/checkout, OS permission dialogs, or irreversible destructive/public-publishing actions that the user has not explicitly approved.

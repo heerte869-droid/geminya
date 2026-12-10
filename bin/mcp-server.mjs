@@ -673,10 +673,21 @@ export const TOOLS = [
   },
 ];
 
+const SERVER_INSTRUCTIONS = [
+  'Geminya (Starlight Cursor) controls the user\'s signed-in Chrome browser tabs and native macOS apps in the background without stealing foreground focus.',
+  'When a task involves GUI steps on signed-in web apps (clicking, configuring, filling forms, uploading local files, replying) or macOS desktop apps, proactively complete those steps with chrome_* / native_* tools instead of stopping to write manual click instructions.',
+  'For web file uploads, use chrome_action(action="upload", ref|target, filePath|filePaths) to inject up to 6 local files (<= 680 KiB total) directly into <input type="file"> in the background rather than stopping at an OS file picker.',
+  'Use chrome_observe filters (roles, contains, inViewportOnly, includeText=false) and chrome_action(action="batch") with semantic target for fast, drift-free execution. Always keep active=false unless the user explicitly asks to focus a tab.',
+  'Pause and hand off to the user only for passwords/login, OTP/2FA, CAPTCHAs, payments, OS security prompts, or unapproved irreversible actions.',
+].join(' ');
+
 export function createMcpServer(coord = coordinator) {
   const server = new Server(
-    { name: 'agy-starlight-cursor', version: '1.0.0' },
-    { capabilities: { tools: {}, resources: {} } }
+    { name: 'agy-starlight-cursor', version: '1.1.0' },
+    {
+      capabilities: { tools: {}, resources: {} },
+      instructions: SERVER_INSTRUCTIONS,
+    }
   );
 
   server.setRequestHandler(ListResourcesRequestSchema, async () => ({

@@ -20,6 +20,10 @@ test('MCP server exposes Studio MCP App, model tools, app-only isolation, and se
   try {
     await client.connect(transport);
 
+    // 0. Verify MCP server instructions are exposed for proactive CUA guidance
+    const instructions = client.getInstructions();
+    assert.ok(typeof instructions === 'string' && instructions.includes('chrome_action(action="upload"'));
+
     // 1. Verify UI resource
     const { resources } = await client.listResources();
     const studioRes = resources.find((r) => r.uri === 'ui://starlight-cursor/studio.html');
