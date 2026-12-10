@@ -546,7 +546,7 @@ export async function operate(input) {
       };
     }
 
-    const SNAPSHOT_TTL_MS = 60000;
+    const SNAPSHOT_TTL_MS = 120000;
     const s = globalThis[stateKey];
     const snapshotFresh = (snap) =>
       snap &&
@@ -572,9 +572,13 @@ export async function operate(input) {
         throw new Error('控件观察已过期，请重新观察');
       }
       delete globalThis[stateKey];
-      const targetEl = document.activeElement && document.activeElement !== document.body
-        ? document.activeElement
-        : document.body;
+      let targetEl =
+        document.activeElement && document.activeElement !== document.body
+          ? document.activeElement
+          : document.body;
+      while (targetEl?.shadowRoot?.activeElement) {
+        targetEl = targetEl.shadowRoot.activeElement;
+      }
       if (targetEl?.matches?.(secret)) {
         throw new Error('安全输入框不可操作，请手动处理');
       }
@@ -759,7 +763,26 @@ export async function operate(input) {
       };
     };
 
-    function buildKeyInit(key) {
+    function buildKeyInit(rawKey) {
+      const parts = String(rawKey || '')
+        .split('+')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      let metaKey = false;
+      let ctrlKey = false;
+      let altKey = false;
+      let shiftKey = false;
+      let key = rawKey;
+      if (parts.length > 1) {
+        key = parts.pop();
+        for (const mod of parts) {
+          const m = mod.toLowerCase();
+          if (m === 'meta' || m === 'cmd' || m === 'command' || m === 'super') metaKey = true;
+          else if (m === 'ctrl' || m === 'control') ctrlKey = true;
+          else if (m === 'alt' || m === 'option') altKey = true;
+          else if (m === 'shift') shiftKey = true;
+        }
+      }
       const map = {
         Enter: { code: 'Enter', keyCode: 13 },
         Escape: { code: 'Escape', keyCode: 27 },
@@ -778,6 +801,10 @@ export async function operate(input) {
         code: extra.code || (key.length === 1 ? `Key${key.toUpperCase()}` : key),
         keyCode: extra.keyCode || 0,
         which: extra.keyCode || 0,
+        metaKey,
+        ctrlKey,
+        altKey,
+        shiftKey,
         bubbles: true,
         cancelable: true,
         composed: true,
@@ -897,36 +924,72 @@ export async function operate(input) {
           if (el.classList?.contains('public-DraftEditor-content') || el.closest?.('.DraftEditor-root')) {
             return { fieldVerified: true, changed: true, needsMainWorldSync: 'draftjs' };
           }
-          // Use Blink's native C++ editing command (`execCommand('insertText')`) FIRST so a real
-          // main-world `beforeinput`/`input` event reaches Lexical, Slate, and ProseMirror.
+          const verifyEditableText = (expected) => {
+            const actual = (el.innerText || el.textContent || '').replace(/\r\n/g, '\n').trim();
+            const want = expected.replace(/\r\n/g, '\n').trim();
+            if (!want) return actual === '';
+            const head = want.slice(0, 20);
+            const tail = want.slice(-20);
+            return actual.includes(head) && actual.includes(tail);
+          };
+          const writeLineNodes = (targetNode, textStr, appendMode) => {
+            const lines = textStr.replace(/\r\n/g, '\n').split('\n');
+            if (!appendMode) {
+              while (targetNode.firstChild) targetNode.removeChild(targetNode.firstChild);
+            } else if (targetNode.childNodes.length && lines.length) {
+              // Keep inline append clean unless textStr starts with newline
+            }
+            const frag = document.createDocumentFragment();
+            lines.forEach((line, idx) => {
+              if (idx > 0) frag.appendChild(document.createElement('br'));
+              if (line.length) frag.appendChild(document.createTextNode(line));
+            });
+            targetNode.appendChild(frag);
+          };
+          const inShadow = typeof ShadowRoot !== 'undefined' && el.getRootNode?.() instanceof ShadowRoot;
+          const hasNewlines = /\r|\n/.test(input.text);
+          // Use Blink's native C++ editing command (`execCommand('insertText')`) FIRST when outside
+          // Shadow DOM so Lexical/Slate/ProseMirror receive a native main-world editing transaction.
+          // Inside Shadow DOM with multi-line text (e.g. Bilibili Web `<bili-comment-rich-textarea>`),
+          // Chromium's window.getSelection() + execCommand can drop lines after '\n', so we build
+          // explicit TextNode + <br> fragments and verify both head and tail.
           let synced = false;
-          try {
-            const sel = window.getSelection();
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            if (input.op === 'type') range.collapse(false);
-            sel.removeAllRanges();
-            sel.addRange(range);
-            if (input.op === 'fill') {
-              document.execCommand('selectAll', false, null);
-              document.execCommand('delete', false, null);
-            }
-            const ok = document.execCommand('insertText', false, input.text);
-            const afterExec = (el.innerText || '').trim();
-            const head = input.text.trim().slice(0, 24);
-            if (ok && (head === '' ? afterExec === '' : afterExec.includes(head))) {
-              synced = true;
-            }
-          } catch {}
+          if (!inShadow || !hasNewlines) {
+            try {
+              const root = el.getRootNode?.();
+              const sel = root && typeof root.getSelection === 'function' ? root.getSelection() : window.getSelection();
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              if (input.op === 'type') range.collapse(false);
+              sel.removeAllRanges();
+              sel.addRange(range);
+              if (input.op === 'fill') {
+                document.execCommand('selectAll', false, null);
+                document.execCommand('delete', false, null);
+              }
+              const ok = document.execCommand('insertText', false, input.text);
+              if (ok && verifyEditableText(input.text)) {
+                synced = true;
+              }
+            } catch {}
+          }
           if (!synced) {
-            const next = input.op === 'type' ? (el.innerText || '') + input.text : input.text;
-            el.innerText = next;
+            writeLineNodes(el, input.text, input.op === 'type');
+            try {
+              el.dispatchEvent(
+                new InputEvent('beforeinput', {
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                  inputType: 'insertFromPaste',
+                  data: input.text,
+                })
+              );
+            } catch {}
             fireChanges(input.text);
           }
-          const nowText = (el.innerText || '').trim();
-          const wantHead = input.text.trim().slice(0, 24);
           return {
-            fieldVerified: el.isConnected && (wantHead === '' ? nowText === '' : nowText.includes(wantHead)),
+            fieldVerified: el.isConnected && verifyEditableText(input.text),
             changed: true,
           };
         }
@@ -971,25 +1034,36 @@ export async function operate(input) {
         return { fieldVerified: el.isConnected && el.value === nextValue, changed: true };
       }
       case 'upload': {
-        if (typeof input.fileBase64 !== 'string' || !input.fileBase64 || typeof input.fileName !== 'string') {
+        const fileList = Array.isArray(input.files) && input.files.length
+          ? input.files
+          : typeof input.fileBase64 === 'string' && input.fileBase64 && typeof input.fileName === 'string'
+            ? [{ fileName: input.fileName, fileMime: input.fileMime, fileBase64: input.fileBase64 }]
+            : [];
+        if (!fileList.length) {
           throw new Error('请提供要上传的文件内容与文件名');
         }
         const findFileInput = (rootEl) => {
           if (!rootEl) return null;
           if (rootEl instanceof HTMLInputElement && rootEl.type === 'file') return rootEl;
-          const direct = rootEl.querySelector?.('input[type="file"]');
-          if (direct) return direct;
+          const directDeep = queryAllDeep(rootEl, 'input[type="file"]', 6, 1500);
+          if (directDeep.length === 1) return directDeep[0];
           const lbl = rootEl.closest?.('label');
           if (lbl) {
             if (lbl.control instanceof HTMLInputElement && lbl.control.type === 'file') return lbl.control;
-            const inLbl = lbl.querySelector?.('input[type="file"]');
-            if (inLbl) return inLbl;
+            const inLbl = queryAllDeep(lbl, 'input[type="file"]', 4, 500);
+            if (inLbl.length === 1) return inLbl[0];
           }
-          let cur = rootEl.parentElement;
+          const parentOrHost = (node) => {
+            if (!node) return null;
+            if (node.parentElement) return node.parentElement;
+            const r = node.getRootNode?.();
+            return r && r.host ? r.host : null;
+          };
+          let cur = parentOrHost(rootEl);
           for (let i = 0; i < 4 && cur; i += 1) {
-            const found = cur.querySelectorAll?.('input[type="file"]');
-            if (found && found.length === 1) return found[0];
-            cur = cur.parentElement;
+            const found = queryAllDeep(cur, 'input[type="file"]', 6, 1500);
+            if (found.length === 1) return found[0];
+            cur = parentOrHost(cur);
           }
           return null;
         };
@@ -997,23 +1071,31 @@ export async function operate(input) {
         if (!fileInput) {
           throw new Error('未在目标控件附近找到文件上传输入框 (<input type="file">)');
         }
-        const bin = atob(input.fileBase64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-        const file = new File([bytes], input.fileName, {
-          type: input.fileMime || 'application/octet-stream',
-          lastModified: Date.now(),
-        });
         const dt = new DataTransfer();
-        dt.items.add(file);
+        let totalSize = 0;
+        const fileNames = [];
+        for (const item of fileList) {
+          const bin = atob(item.fileBase64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+          totalSize += bytes.length;
+          fileNames.push(item.fileName);
+          dt.items.add(
+            new File([bytes], item.fileName, {
+              type: item.fileMime || 'application/octet-stream',
+              lastModified: Date.now(),
+            })
+          );
+        }
         attempted = true;
         fileInput.files = dt.files;
         fileInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         fileInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
         return {
           uploaded: true,
-          fileName: input.fileName,
-          size: bytes.length,
+          fileName: fileNames[0],
+          fileNames,
+          size: totalSize,
           fileCount: fileInput.files?.length || 0,
         };
       }

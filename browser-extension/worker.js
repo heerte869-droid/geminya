@@ -686,28 +686,155 @@ async function execute(m, port) {
 
   try {
     valid();
+    const syncMainWorldEditor = async (syncMode, textVal, isAppend) => {
+      await chrome.scripting
+        .executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          args: [syncMode, String(textVal || ''), isAppend === true],
+          func: (mode, text, append) => {
+            if (mode === 'codemirror5') {
+              const host = document.activeElement?.closest?.('.CodeMirror') || document.querySelector('.CodeMirror');
+              const cm = host?.CodeMirror;
+              if (cm && typeof cm.setValue === 'function') {
+                cm.setValue(append ? String(cm.getValue() || '') + text : text);
+                return true;
+              }
+              return false;
+            }
+            if (mode === 'draftjs') {
+              const el = document.activeElement?.isContentEditable
+                ? document.activeElement
+                : document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
+              if (!el) return false;
+              el.focus();
+              try {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                if (append) range.collapse(false);
+                sel.removeAllRanges();
+                sel.addRange(range);
+              } catch {}
+              const dt = new DataTransfer();
+              dt.setData('text/plain', text);
+              el.dispatchEvent(
+                new ClipboardEvent('paste', {
+                  bubbles: true,
+                  cancelable: true,
+                  clipboardData: dt,
+                })
+              );
+              return true;
+            }
+            return false;
+          },
+        })
+        .catch(() => null);
+      await new Promise((r) => setTimeout(r, 120));
+    };
+
+    const resolveTargetInTree = (tree, targetSpec) => {
+      const nodes = Array.isArray(tree) ? tree : [];
+      const roleWant = typeof targetSpec.role === 'string' && targetSpec.role.trim()
+        ? targetSpec.role.trim().toLowerCase()
+        : null;
+      const titleWant = typeof targetSpec.title === 'string' && targetSpec.title.trim()
+        ? targetSpec.title.trim()
+        : null;
+      const containsWant = typeof targetSpec.contains === 'string' && targetSpec.contains.trim()
+        ? targetSpec.contains.trim().toLowerCase()
+        : null;
+      const match = (n, ci) => {
+        if (!n || !n.ref || n.disabled) return false;
+        if (roleWant && String(n.role || '').toLowerCase() !== roleWant) return false;
+        const t = String(n.title || '');
+        const v = String(n.value || '');
+        const h = String(n.href || '');
+        if (titleWant && (ci ? t.toLowerCase() !== titleWant.toLowerCase() : t !== titleWant)) return false;
+        if (containsWant && !`${t}\n${v}\n${h}`.toLowerCase().includes(containsWant)) return false;
+        return true;
+      };
+      let cands = nodes.filter((n) => match(n, false));
+      if (!cands.length) cands = nodes.filter((n) => match(n, true));
+      if (!cands.length) throw new Error(`未找到匹配语义目标的控件: ${JSON.stringify(targetSpec)}`);
+      if (Number.isInteger(targetSpec.index)) {
+        if (targetSpec.index < 0 || targetSpec.index >= cands.length) {
+          throw new Error(`语义目标 index=${targetSpec.index} 越界 (仅匹配 ${cands.length} 个控件)`);
+        }
+        return cands[targetSpec.index].ref;
+      }
+      if (cands.length > 1) {
+        throw new Error(`语义目标匹配到 ${cands.length} 个控件，请指定 index 或缩小条件`);
+      }
+      return cands[0].ref;
+    };
+
+    const relocateBatchRef = (tree, refId, hint) => {
+      if (!refId || !hint || !Array.isArray(tree) || !tree.length) return refId;
+      const current = tree.find((n) => n.ref === refId);
+      const sameRole = current && (!hint.role || current.role === hint.role);
+      const sameTitle = current && (!hint.title || current.title === hint.title);
+      const sameHref = current && (!hint.href || current.href === hint.href);
+      if (sameRole && sameTitle && sameHref) return refId;
+      // The prior step scrolled or mutated the DOM and re-indexed refs; relocate safely instead of misclicking.
+      const matches = tree.filter(
+        (n) =>
+          !n.disabled &&
+          (!hint.role || n.role === hint.role) &&
+          (!hint.title || n.title === hint.title) &&
+          (!hint.href || n.href === hint.href)
+      );
+      if (matches.length === 1) return matches[0].ref;
+      throw new Error(
+        `批量操作中目标 ref=${refId} (${hint.role}:${hint.title || ''}) 已因页面滚动或更新移位，请改用 target 语义定位或重新观察`
+      );
+    };
+
     if (m.op === 'batch') {
       const steps = Array.isArray(m.args.steps) ? m.args.steps.slice(0, 12) : [];
       if (!steps.length) throw new Error('批量操作需要至少一个步骤');
       const results = [];
       let snapId = m.args.snapshotId;
+      let currentTree = null;
       for (let i = 0; i < steps.length; i++) {
         valid();
         const step = steps[i];
-        if (!snapId) {
+        if (step.action === 'wait') {
+          const ms = Math.max(0, Math.min(2000, Number(step.amount) || 300));
+          await new Promise((r) => setTimeout(r, ms));
+          results.push({ step: i, action: 'wait', result: { waitedMs: ms } });
+          continue;
+        }
+        if (!snapId || (step.target && !currentTree)) {
           const obs = await runInPage({ ...input, op: 'observe' }, tabId);
           snapId = obs.result.snapshotId;
+          currentTree = obs.result.tree || [];
+        }
+        let stepRef = step.ref;
+        if (step.target) {
+          stepRef = resolveTargetInTree(currentTree, step.target);
+        } else if (i > 0 && stepRef && step.refHint && currentTree) {
+          stepRef = relocateBatchRef(currentTree, stepRef, step.refHint);
         }
         const stepInput = {
           ...input,
           ...step,
+          ref: stepRef,
           op: step.action,
           snapshotId: snapId,
           callId: `${m.id}:${i}`,
         };
         const stepRow = await runInPage(stepInput, tabId);
-        results.push({ step: i, action: step.action, ref: step.ref, result: stepRow.result });
+        if (
+          (step.action === 'fill' || step.action === 'type') &&
+          (stepRow.result?.needsMainWorldSync === 'codemirror5' || stepRow.result?.needsMainWorldSync === 'draftjs')
+        ) {
+          await syncMainWorldEditor(stepRow.result.needsMainWorldSync, step.text, step.action === 'type');
+        }
+        results.push({ step: i, action: step.action, ref: stepRef, result: stepRow.result });
         snapId = null;
+        currentTree = null;
         if (stepRow.result?.navigate) {
           await chrome.tabs.update(tabId, { url: stepRow.result.navigate });
           if (target === owner) {
@@ -722,8 +849,10 @@ async function execute(m, port) {
           return { batch: results, urlChanged: true, url: liveMeta.url, requiresObservation: true };
         }
         if (i < steps.length - 1) {
+          await new Promise((r) => setTimeout(r, 35));
           const nextObs = await runInPage({ ...input, op: 'observe' }, tabId);
           snapId = nextObs.result.snapshotId;
+          currentTree = nextObs.result.tree || [];
         }
       }
       const finalObs = await runInPage({ ...input, op: 'observe' }, tabId).catch(() => null);
@@ -749,52 +878,7 @@ async function execute(m, port) {
       (m.op === 'fill' || m.op === 'type') &&
       (row.result?.needsMainWorldSync === 'codemirror5' || row.result?.needsMainWorldSync === 'draftjs')
     ) {
-      const mode = row.result.needsMainWorldSync;
-      await chrome.scripting
-        .executeScript({
-          target: { tabId },
-          world: 'MAIN',
-          args: [mode, String(m.args.text || ''), m.op === 'type'],
-          func: (syncMode, text, isAppend) => {
-            if (syncMode === 'codemirror5') {
-              const host = document.activeElement?.closest?.('.CodeMirror') || document.querySelector('.CodeMirror');
-              const cm = host?.CodeMirror;
-              if (cm && typeof cm.setValue === 'function') {
-                cm.setValue(isAppend ? String(cm.getValue() || '') + text : text);
-                return true;
-              }
-              return false;
-            }
-            if (syncMode === 'draftjs') {
-              const el = document.activeElement?.isContentEditable
-                ? document.activeElement
-                : document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
-              if (!el) return false;
-              el.focus();
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(el);
-                if (isAppend) range.collapse(false);
-                sel.removeAllRanges();
-                sel.addRange(range);
-              } catch {}
-              const dt = new DataTransfer();
-              dt.setData('text/plain', text);
-              el.dispatchEvent(
-                new ClipboardEvent('paste', {
-                  bubbles: true,
-                  cancelable: true,
-                  clipboardData: dt,
-                })
-              );
-              return true;
-            }
-            return false;
-          },
-        })
-        .catch(() => null);
-      await new Promise((r) => setTimeout(r, 120));
+      await syncMainWorldEditor(row.result.needsMainWorldSync, m.args.text, m.op === 'type');
     }
     if (m.op === 'openLinkTab' && row.result.navigate) {
       const source = await chrome.tabs.get(tabId);

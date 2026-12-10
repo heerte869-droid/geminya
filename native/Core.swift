@@ -259,6 +259,9 @@ private let observeTier2Attrs: [String] = [
 func isBenignAXError(_ code: AXError) -> Bool {
     code == .success || code == .noValue || code == .attributeUnsupported || code == .notImplemented
 }
+func isDetachedAXError(_ code: AXError) -> Bool {
+    code == .invalidUIElement
+}
 func decodeAXBatchSlot(_ raw: CFTypeRef) -> (value: CFTypeRef?, error: AXError) {
     if CFGetTypeID(raw) == CFNullGetTypeID() {
         return (nil, .noValue)
@@ -295,6 +298,9 @@ func isSecureValues(role: String?, subrole: String?, protectedContent: CFTypeRef
 }
 func isSecure(_ e: AXUIElement) -> Bool {
     if let slots = axBatch(e, [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent"]) {
+        if isDetachedAXError(slots[0].error) || isDetachedAXError(slots[1].error) || isDetachedAXError(slots[2].error) {
+            return false
+        }
         if !isBenignAXError(slots[0].error) || !isBenignAXError(slots[1].error) || !isBenignAXError(slots[2].error) {
             return true
         }
@@ -303,6 +309,7 @@ func isSecure(_ e: AXUIElement) -> Bool {
     var rVal: CFTypeRef?; let rErr = AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &rVal)
     var sVal: CFTypeRef?; let sErr = AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &sVal)
     var pVal: CFTypeRef?; let pErr = AXUIElementCopyAttributeValue(e, "AXProtectedContent" as CFString, &pVal)
+    if isDetachedAXError(rErr) || isDetachedAXError(sErr) || isDetachedAXError(pErr) { return false }
     if !isBenignAXError(rErr) || !isBenignAXError(sErr) || !isBenignAXError(pErr) { return true }
     return isSecureValues(role: rVal as? String, subrole: sVal as? String, protectedContent: pVal)
 }
@@ -753,7 +760,7 @@ final class NativeEngine: @unchecked Sendable {
             let ref=UUID().uuidString
             // Tier 1: query ONLY security & geometry attributes first (zero read of value/children on secure controls).
             let tier1=axBatch(e,observeTier1Attrs)
-            if let tier1, tier1[0].error == .invalidUIElement { continue }
+            if let tier1, isDetachedAXError(tier1[0].error) || isDetachedAXError(tier1[1].error) || isDetachedAXError(tier1[2].error) { continue }
             let roleRaw=(tier1 != nil ? tier1![0].value as? String : axString(e,kAXRoleAttribute))
             let role=roleRaw.map { String($0.prefix(4096)) } ?? "AXUnknown"
             let secret:Bool
@@ -1080,6 +1087,7 @@ func coreSelfTest() throws -> [String:Any] {
     let decodedNull=decodeAXBatchSlot(kCFNull)
     try expect(decodedNull.value == nil && decodedNull.error == .noValue,"batch AX kCFNull slot decodes to nil/noValue")
     try expect(!isBenignAXError(.cannotComplete) && isBenignAXError(.noValue) && isBenignAXError(.attributeUnsupported),"security AX error classification fails closed")
+    try expect(isDetachedAXError(.invalidUIElement) && !isDetachedAXError(.cannotComplete),"detached Electron AX nodes skip cleanly without poisoning secure state")
     try expect(forbiddenOrigin("blob:http://127.0.0.1:59721/550e8400-e29b",denied:["http://127.0.0.1:59721"]),"blob control-plane origin is forbidden")
     try expect(isBrowserBundle("com.kagi.kagimacOS") && isBrowserBundle("com.duckduckgo.macos.browser"),"expanded browser bundle list catches secondary browsers")
     try expect(isOwnAppBundleFileURL("file:///Applications/Demo.app/Contents/Resources/index.html",appBundleURL:URL(fileURLWithPath:"/Applications/Demo.app")),"own app bundle file URL admitted")

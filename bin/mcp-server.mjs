@@ -260,7 +260,7 @@ export const TOOLS = [
                   title: { type: 'string' },
                   desc: { type: 'string' },
                   contains: { type: 'string' },
-                  index: { type: 'number' },
+                  index: { type: 'number', description: 'Optional 0-based match index when multiple controls match.' },
                 },
                 additionalProperties: false,
               },
@@ -291,7 +291,7 @@ export const TOOLS = [
             title: { type: 'string' },
             desc: { type: 'string' },
             contains: { type: 'string' },
-            index: { type: 'number' },
+            index: { type: 'number', description: 'Optional 0-based match index when multiple controls match.' },
           },
           additionalProperties: false,
         },
@@ -394,6 +394,27 @@ export const TOOLS = [
           type: 'boolean',
           description: 'If true with screenshot=true, briefly activate a background task tab so captureVisibleTab succeeds.',
         },
+        roles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional allowlist of DOM roles to return (e.g. ["button", "textbox", "link"]).',
+        },
+        contains: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter across title/value/href for compact surgical lookups.',
+        },
+        inViewportOnly: {
+          type: 'boolean',
+          description: 'If true, only return controls currently intersecting the visible viewport.',
+        },
+        includeText: {
+          type: 'boolean',
+          description: 'Include extracted page text excerpt (default true; pass false for compact control-only snapshots).',
+        },
+        maxElements: {
+          type: 'number',
+          description: 'Optional maximum number of tree controls to return (1..300).',
+        },
       },
       additionalProperties: false,
     },
@@ -402,7 +423,7 @@ export const TOOLS = [
     name: 'chrome_action',
     title: '操作 Chrome 网页',
     description:
-      'Execute verified DOM or tab action(s) on the connected Chrome tab with the Gemini酱 animated in-page cursor. Use action="batch" with `steps` to execute up to 12 consecutive form/click steps in one fast round-trip.',
+      'Execute verified DOM or tab action(s) on the connected Chrome tab with the Gemini酱 animated in-page cursor. Supports semantic `target` ({role, title, contains, index}) on single actions and `batch` steps so clicks stay accurate even when prior steps scroll or re-index refs.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -441,6 +462,17 @@ export const TOOLS = [
         },
         snapshotId: { type: 'string' },
         ref: { type: 'string' },
+        target: {
+          type: 'object',
+          description: 'Semantic DOM control selector ({role, title, contains, index}) resolved against the live snapshot.',
+          properties: {
+            role: { type: 'string' },
+            title: { type: 'string' },
+            contains: { type: 'string' },
+            index: { type: 'number', description: 'Optional 0-based match index when multiple controls match.' },
+          },
+          additionalProperties: false,
+        },
         text: { type: 'string' },
         key: { type: 'string' },
         checked: { type: 'boolean' },
@@ -458,15 +490,52 @@ export const TOOLS = [
           type: 'string',
           description: 'For action="upload": local file path (<= 680 KiB, e.g. JPG/PNG/WebP/MD/PDF) injected into the target <input type="file"> in pure background without OS file pickers.',
         },
+        filePaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'For action="upload": up to 6 local file paths (combined <= 680 KiB) injected together into a multi-file <input type="file">.',
+        },
+        roles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional role filter for the returned post-action snapshot.',
+        },
+        contains: {
+          type: 'string',
+          description: 'Optional substring filter for the returned post-action snapshot.',
+        },
+        inViewportOnly: {
+          type: 'boolean',
+          description: 'Filter returned post-action snapshot controls to the visible viewport.',
+        },
+        includeText: {
+          type: 'boolean',
+          description: 'Include extracted page text in the returned post-action snapshot (default true; pass false for compact output).',
+        },
+        maxElements: {
+          type: 'number',
+          description: 'Optional max controls in the returned post-action snapshot (1..300).',
+        },
         steps: {
           type: 'array',
-          description: 'Ordered DOM steps for action="batch" (up to 12 steps).',
+          description: 'Ordered DOM steps for action="batch" (up to 12 steps, including action="wait" and semantic `target`).',
           items: {
             type: 'object',
             required: ['action'],
             properties: {
               action: { type: 'string' },
               ref: { type: 'string' },
+              target: {
+                type: 'object',
+                description: 'Semantic selector resolved against the fresh post-step snapshot (eliminates ref drift after scroll/DOM updates).',
+                properties: {
+                  role: { type: 'string' },
+                  title: { type: 'string' },
+                  contains: { type: 'string' },
+                  index: { type: 'number', description: 'Optional 0-based match index.' },
+                },
+                additionalProperties: false,
+              },
               text: { type: 'string' },
               key: { type: 'string' },
               checked: { type: 'boolean' },
@@ -687,6 +756,11 @@ export function createMcpServer(coord = coordinator) {
             screenshot: args.screenshot === true,
             tabId: args.tabId,
             activate: args.activate === true,
+            roles: args.roles,
+            contains: args.contains,
+            inViewportOnly: args.inViewportOnly === true,
+            includeText: args.includeText !== false,
+            maxElements: args.maxElements,
             signal,
           });
           return okJson(res, res?.snapshot?.image);
