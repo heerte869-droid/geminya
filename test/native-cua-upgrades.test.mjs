@@ -6,7 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { StarlightCoordinator } from '../lib/coordinator.js';
-import { DEFAULT_CONFIG } from '../lib/config-store.js';
+import { DEFAULT_CONFIG, DEFAULT_HELPER_PATH } from '../lib/config-store.js';
+import { NativeClient } from '../lib/native-client.js';
 
 function makeMockNative({ onAction } = {}) {
   const emitter = new EventEmitter();
@@ -264,5 +265,35 @@ test('interrupted nativeAction attaches read-only postState probe to error detai
     );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('live starlight-helper windows.list exposes manualAccessibilityRetried & offSpaceWindows without strip ghosts', async (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('macOS-only live helper test');
+    return;
+  }
+  const client = new NativeClient({ helperPath: DEFAULT_HELPER_PATH });
+  try {
+    await client.start();
+    const st = await client.request('status', {});
+    if (!st?.permissions?.accessibility) {
+      t.skip('Accessibility permission not granted in this environment');
+      return;
+    }
+    await client.request('session.start', { privateSkyLight: true, permissionMode: 'standard' });
+    const res = await client.request('windows.list', {
+      bundleId: 'com.apple.finder',
+      deniedOrigins: ['http://127.0.0.1:59999'],
+    });
+    assert.ok(Array.isArray(res.windows));
+    assert.ok(res.discovery && typeof res.discovery === 'object');
+    assert.equal(typeof res.discovery.manualAccessibilityRetried, 'boolean');
+    assert.ok(Array.isArray(res.discovery.offSpaceWindows));
+    for (const w of res.discovery.offSpaceWindows) {
+      assert.ok(w.frame.height >= 200 && w.frame.width >= 200, 'strip windows (<60px) must never appear in offSpaceWindows');
+    }
+  } finally {
+    await client.dispose();
   }
 });

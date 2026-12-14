@@ -478,6 +478,29 @@ func backgroundPlaybackLayout() -> [String:Any] {
     return ["left":Int(ceil(best.x)),"top":Int(ceil(best.y)),"width":Int(size.width),"height":Int(size.height),"exposedEstimate":highest>0]
 }
 
+func filterLiveCGWindows(for pid: pid_t, in infos: [[String: Any]]) -> [[String: Any]] {
+    infos.compactMap { info -> [String: Any]? in
+        guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else { return nil }
+        let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        guard layer == 0 else { return nil }
+        guard let bounds = info[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+        // Exclude Electron/Codex invisible menu-bar placeholder strips (e.g. 1470x30 / 1470x33)
+        // and tiny utility popups; retain only substantial real application windows.
+        guard rect.height >= 60, rect.width >= 200, rect.height >= 200 else { return nil }
+        let wid = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+        guard wid > 0 else { return nil }
+        let onScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+        let title = (info[kCGWindowName as String] as? String) ?? ""
+        return [
+            "windowId": wid,
+            "title": String(title.prefix(512)),
+            "frame": rectJSON(rect),
+            "onScreen": onScreen,
+        ]
+    }
+}
+
 func isTopmostNormalWindow(at point: CGPoint, expectedWindowID: CGWindowID) -> Bool {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return true
@@ -570,6 +593,20 @@ final class NativeEngine: @unchecked Sendable {
         let effectiveStatus:AXError = !result.isEmpty ? .success : windowStatus
         return (result, effectiveStatus)
     }
+    func discoverAXWindowsWithRetry(_ root: AXUIElement, pid: pid_t, cg: [[String: Any]]) -> (windows: [AXUIElement], status: AXError, retriedManualAX: Bool, liveCG: [[String: Any]]) {
+        let initial = discoverAXWindows(root)
+        let liveCG = filterLiveCGWindows(for: pid, in: cg)
+        if !initial.windows.isEmpty || liveCG.isEmpty {
+            return (initial.windows, initial.status, false, liveCG)
+        }
+        // Heavy Electron apps (e.g. Codex/ChatGPT) may suspend AX tree exposure when unfocused
+        // or take >0.8s during GC. Enable AXManualAccessibility and retry once with a 2.0s timeout.
+        _ = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetMessagingTimeout(root, 2.0)
+        let retried = discoverAXWindows(root)
+        AXUIElementSetMessagingTimeout(root, 0.8)
+        return (retried.windows, retried.status, true, liveCG)
+    }
     func requireAX() throws { guard AXIsProcessTrusted() else { throw NativeError("permission_denied","Accessibility permission is not granted; use the user settings flow") } }
     func apps() -> [String:Any] {
         let rows=NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { app -> [String:Any]? in
@@ -631,32 +668,56 @@ final class NativeEngine: @unchecked Sendable {
     func windows(_ bundle:String,denied:[String]=[]) throws -> [String:Any] {
         let app=try runningApp(bundle); try requireAX()
         let root=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(root,0.8)
-        let discovered=discoverAXWindows(root)
-        guard discovered.status == .success || discovered.status == .noValue else {throw NativeError("window_discovery_unavailable","Application windows are not accessible yet (AX code \(discovered.status.rawValue))")}
-        let ws=discovered.windows
         let cg=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+        let discovered=discoverAXWindowsWithRetry(root,pid:app.processIdentifier,cg:cg)
+        guard discovered.status == .success || discovered.status == .noValue || !discovered.liveCG.isEmpty else {
+            throw NativeError("window_discovery_unavailable","Application windows are not accessible yet (AX code \(discovered.status.rawValue))")
+        }
+        let ws=discovered.windows
         var result:[[String:Any]]=[],rejected:[String]=[],unmatched:[[String:Any]]=[]
+        var matchedIDs=Set<Int>()
         for w in ws.prefix(128) {
             do {try assertControlPlane(w,bundle:bundle,denied:denied)} catch {rejected.append((error as? NativeError)?.code ?? "window_inspection_failed");continue}
             guard let frame=axFrame(w) else {rejected.append("window_geometry_unavailable");continue}
             guard let id=matchWindow(app,w,frame,cg,ws) else {
                 rejected.append("window_identity_unmatched")
                 let candidates=cg.filter{($0[kCGWindowOwnerPID as String] as? Int)==Int(app.processIdentifier) && ($0[kCGWindowLayer as String] as? Int ?? 0)==0}.compactMap { info -> [String:Any]? in
-                    guard let bounds=info[kCGWindowBounds as String] as? [String:Any],let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary) else {return nil}
+                    guard let bounds=info[kCGWindowBounds as String] as? [String:Any],let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary),rect.height>=60 else {return nil}
                     return ["windowId":info[kCGWindowNumber as String] ?? 0,"frame":rectJSON(rect)]
                 }
                 unmatched.append(["axFrame":rectJSON(frame),"candidates":candidates]);continue
             }
+            matchedIDs.insert(Int(id))
             result.append(["windowId":Int(id),"pid":Int(app.processIdentifier),"title":axString(w,kAXTitleAttribute,limit:512) ?? "","frame":rectJSON(frame),"minimized":ax(w,kAXMinimizedAttribute) as? Bool ?? false,"hidden":app.isHidden,"frontmost":app.isActive])
         }
-        return ["windows":result,"discovery":["axWindowCount":ws.count,"rejected":rejected,"unmatchedGeometry":unmatched,"ready":!result.isEmpty]]
+        let offSpaceWindows = discovered.liveCG.filter { win in
+            let wid = win["windowId"] as? Int ?? 0
+            if matchedIDs.contains(wid) { return false }
+            return ws.isEmpty || (win["onScreen"] as? Bool != true)
+        }
+        var discovery:[String:Any] = [
+            "axWindowCount": ws.count,
+            "rejected": rejected,
+            "unmatchedGeometry": unmatched,
+            "manualAccessibilityRetried": discovered.retriedManualAX,
+            "offSpaceWindows": offSpaceWindows,
+            "ready": !result.isEmpty,
+        ]
+        if result.isEmpty && !offSpaceWindows.isEmpty {
+            discovery["diagnosis"] = "window_on_other_space"
+            discovery["message"] = "Application has \(offSpaceWindows.count) live window(s) in WindowServer, but none are exposed via Accessibility on the current Space (likely on another desktop Space or occluded by a fullscreen app)."
+        }
+        var payload:[String:Any] = ["windows": result, "discovery": discovery]
+        if !offSpaceWindows.isEmpty { payload["offSpaceWindows"] = offSpaceWindows }
+        return payload
     }
     func matchWindow(_ app:NSRunningApplication,_ element:AXUIElement,_ frame:CGRect,_ infos:[[String:Any]],_ peers:[AXUIElement]) -> CGWindowID? {
         let pid=app.processIdentifier
         let title=axString(element,kAXTitleAttribute) ?? ""
         let matches=infos.filter { info in
             guard (info[kCGWindowOwnerPID as String] as? Int)==Int(pid),(info[kCGWindowLayer as String] as? Int ?? 0)==0,
-                  let bounds=info[kCGWindowBounds as String] as? [String:Any], let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary) else { return false }
+                  let bounds=info[kCGWindowBounds as String] as? [String:Any], let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary),
+                  rect.height >= 60 else { return false }
             return sameRect(frame,rect)
         }
         if matches.count==1 { return (matches[0][kCGWindowNumber as String] as? NSNumber)?.uint32Value }
@@ -698,8 +759,9 @@ final class NativeEngine: @unchecked Sendable {
         }
         try requireAX()
         let root=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(root,0.8)
-        let ws=discoverAXWindows(root).windows
         let cg=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+        let discovered=discoverAXWindowsWithRetry(root,pid:app.processIdentifier,cg:cg)
+        let ws=discovered.windows
         var candidates:[WindowTarget]=[]
         for w in ws {
             guard let frame=axFrame(w),let id=matchWindow(app,w,frame,cg,ws),requested==nil || requested==id else { continue }
@@ -708,6 +770,24 @@ final class NativeEngine: @unchecked Sendable {
         }
         if candidates.count==1 { return candidates[0] }
         if requested==nil, let focus=ax(root,kAXFocusedWindowAttribute),let found=candidates.first(where:{CFEqual($0.element,focus)}) { return found }
+        if candidates.isEmpty, !app.isHidden {
+            let matchingOffSpace = discovered.liveCG.filter { win in
+                let wid = win["windowId"] as? Int ?? 0
+                return requested == nil || Int(requested!) == wid
+            }
+            if !matchingOffSpace.isEmpty {
+                let ids = matchingOffSpace.compactMap { $0["windowId"] as? Int }.map(String.init).joined(separator: ",")
+                throw NativeError(
+                    "window_on_other_space",
+                    "Application has \(matchingOffSpace.count) live window(s) in WindowServer (windowId=\(ids)), but none are exposed on the current macOS Space via Accessibility (another Space or occluded by fullscreen). Switch to that Space or exit fullscreen, then retry.",
+                    details: [
+                        "offSpaceWindows": matchingOffSpace,
+                        "manualAccessibilityRetried": discovered.retriedManualAX,
+                        "axWindowCount": ws.count,
+                    ]
+                )
+            }
+        }
         throw NativeError("window_unavailable","No unique matching AX/WindowServer window; specify a current windowId")
     }
     func revalidate(_ s:SnapshotRecord, element:ElementRecord?=nil, allowPaused:Bool=false) throws -> WindowTarget {
@@ -1141,6 +1221,18 @@ func coreSelfTest() throws -> [String:Any] {
     let fpB=computeFingerprint(values:["AXTextField" as CFString,nil,"Title" as CFString,nil,"abc" as CFString,nil,kCFBooleanTrue],actions:["AXPress"])
     let fpC=computeFingerprint(values:["AXTextField" as CFString,nil,"Title" as CFString,nil,"xyz" as CFString,nil,kCFBooleanTrue],actions:["AXPress"])
     try expect(fpA == fpB && fpA != fpC,"batched semantic fingerprint is deterministic and value-sensitive")
+    // Verify filterLiveCGWindows keeps real off-Space main windows while excluding Electron invisible menu strips (1470x30 / 1470x33)
+    var syntheticCG:[[String:Any]] = [
+        [kCGWindowOwnerPID as String:30519,kCGWindowLayer as String:0,kCGWindowNumber as String:121758,kCGWindowName as String:"Codex",kCGWindowIsOnscreen as String:false,kCGWindowBounds as String:["X":100,"Y":80,"Width":1193,"Height":707]],
+        [kCGWindowOwnerPID as String:30519,kCGWindowLayer as String:25,kCGWindowNumber as String:121759,kCGWindowName as String:"Overlay",kCGWindowIsOnscreen as String:true,kCGWindowBounds as String:["X":0,"Y":0,"Width":1200,"Height":800]],
+        [kCGWindowOwnerPID as String:30519,kCGWindowLayer as String:0,kCGWindowNumber as String:121760,kCGWindowName as String:"Tiny",kCGWindowIsOnscreen as String:true,kCGWindowBounds as String:["X":0,"Y":0,"Width":180,"Height":180]],
+        [kCGWindowOwnerPID as String:99999,kCGWindowLayer as String:0,kCGWindowNumber as String:121761,kCGWindowName as String:"OtherApp",kCGWindowIsOnscreen as String:true,kCGWindowBounds as String:["X":0,"Y":0,"Width":1200,"Height":800]],
+    ]
+    for i in 0..<8 {
+        syntheticCG.append([kCGWindowOwnerPID as String:30519,kCGWindowLayer as String:0,kCGWindowNumber as String:121800+i,kCGWindowName as String:"",kCGWindowIsOnscreen as String:false,kCGWindowBounds as String:["X":0,"Y":0,"Width":1470,"Height":i%2==0 ? 30 : 33]])
+    }
+    let filteredCG=filterLiveCGWindows(for:30519,in:syntheticCG)
+    try expect(filteredCG.count == 1 && (filteredCG[0]["windowId"] as? Int) == 121758 && (filteredCG[0]["onScreen"] as? Bool) == false,"filterLiveCGWindows keeps real off-Space window and drops all 8 invisible 1470x30/33 strips, wrong layers, popups, and other PIDs")
     let coreAssertions=passed
     let glideAssertions=try cursorGlideSelfTest();passed+=glideAssertions
     let identityAssertions=try axIdentitySelfTest();passed+=identityAssertions
