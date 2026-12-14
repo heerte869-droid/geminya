@@ -76,7 +76,7 @@ extension NativeEngine {
         // SkyLight delivers targeted PID/window events without moving the physical cursor:
         // global Escape or a physical click inside the target window interrupts immediately,
         // while passive trackpad hover/movement does not falsely abort targeted automation.
-        try state.beginRawInput(generation,backgroundFrame:s.frame)
+        try state.beginRawInput(generation,backgroundFrame:s.frame,backgroundWindowID:s.windowID)
         guard CGPreflightListenEventAccess() else {throw NativeError("permission_denied","Targeted raw input requires Input Monitoring for human-input cancellation")}
         let monitoring=DispatchQueue.main.sync {()->Bool in
             if eventMonitor == nil {eventMonitor=WhaleEvents(state:state,onPause:{[weak self] in self?.pausedNotification?()})}
@@ -137,7 +137,8 @@ extension NativeEngine {
             if let error=deliveryError {state.removeRelease(token);throw error}
         } else if let token=releaseToken {try state.dispatchRelease(generation,token:token) {try privateInput.send(event,pid:s.pid)}}
         else {try state.dispatch(generation) {try privateInput.send(event,pid:s.pid)}}
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==previous else {
+        let currentFront = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if currentFront == s.pid && previous != s.pid {
             state.pause();state.releaseOwnInputs();pausedNotification?()
             throw NativeError("foreground_changed","Target app changed foreground as a side effect; control paused")
         }
@@ -223,7 +224,8 @@ extension NativeEngine {
             try state.dispatchTracking(generation,token:"targeted-unicode",release:cleanup) {do {try privateInput.send(down,pid:s.pid)} catch {deliveryError=error}}
             if let error=deliveryError {state.removeRelease("targeted-unicode");throw error}
             try state.dispatchRelease(generation,token:"targeted-unicode") {try privateInput.send(up,pid:s.pid)}
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier==previous else {
+            let currentFront = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if currentFront == s.pid && previous != s.pid {
                 state.pause();state.releaseOwnInputs();pausedNotification?()
                 throw NativeError("foreground_changed","Target app changed foreground as a side effect; control paused")
             }

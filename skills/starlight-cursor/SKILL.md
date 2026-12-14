@@ -47,11 +47,13 @@ When the user wants to configure cursor size, artwork variant (`large` / `mini`)
    - For **web apps and websites** (e.g., Gemini web, Bilibili, GitHub, HuggingFace, Zhihu, dashboards), **always prefer the Standalone Chrome Extension** over Electron desktop wrappers.
    - Use `native_*` tools for **native macOS apps** (Calculator, Notes, TextEdit, Finder, menu-bar apps, etc.) or desktop-only workflows.
 3. Discover the exact application `bundleId` via `native_apps` (optionally passing `query`). Never guess third-party bundle IDs. If the app is not running, launch it silently with `native_open_app` (never steals foreground).
-4. Inspect the target window using `native_observe { bundleId, windowId?, interactiveOnly?, roles?, screenshot?: false }`. Prefer semantic `target` or AX `elementRef` over raw coordinates.
+4. Inspect the target window using `native_observe { bundleId, windowId?, interactiveOnly?: true, compact?: true, roles?, contains?, screenshot?: false }`. Pass `compact: true` on large Electron windows (e.g. Codex) to get a flat `[ref, role, label, frame, valuePreview]` `elements` table (~80% smaller). Read-only `native_observe` stays available even when paused so you can verify window state safely.
 5. **Fast, continuous, non-disruptive execution**:
    - **Never steal the user's foreground window**: never run `osascript` `activate`/`set frontmost` behind the user's back, and never pass `mode: "foreground"` unless the user explicitly enabled foreground mode in Studio.
+   - Standard macOS/Electron buttons (`AXButton`, `AXPopUpButton`) automatically prefer pointer-free `AXPress` first, then validated SkyLight window-targeted input (`privateSkyLight` enabled by default on supported macOS), so clicking/typing in another foreground window never collides with background work.
    - Prefer `setValue` for whole-field text entry in macOS/Electron inputs (works 100% in background).
-   - For consecutive clicks or multi-step form filling on the same window, prefer `native_click_button { bundleId, names: [...] }` (up to 16 buttons) or `native_action { action: "batch", steps: [...] }` (up to 20 steps; only step 0 may pass `elementRef`).
+   - For multi-session Electron apps, pass `assertTarget: { role: "AXPopUpButton", title: "..." }` on `native_action` to abort before step 0 if the active session header does not match.
+   - For consecutive clicks or multi-step form filling on the same window, prefer `native_click_button { bundleId, names: [...] }` (up to 16 buttons) or `native_action { action: "batch", steps: [...], assertTarget?, compact?: true }` (up to 20 steps; only step 0 may pass `elementRef`). If a step is interrupted, inspect `error.details.postState` (`textInputs[].isEmpty`, `buttons`, `headerControls`) before retrying.
    - Note for Electron desktop wrappers: `setValue` and `scroll` work in pure background, while inactive Electron `<webview>` clicks or native `NSOpenPanel` sheets may require user focus — ask the user before switching focus.
 6. Verify the returned `dispatch.verified` and post-action snapshot. Do not blindly retry uncertain dispatches after a timeout or cancellation; observe first.
 

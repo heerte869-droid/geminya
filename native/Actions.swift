@@ -314,7 +314,7 @@ extension NativeEngine {
                 let isWebClickableFallback:Bool = {
                     guard !advertisedPress else { return false }
                     guard let r = axString(element,kAXRoleAttribute),
-                          ["AXGroup","AXStaticText","AXImage","AXGenericElement","AXList","AXTab","AXHeading","AXCell"].contains(r) else { return false }
+                          [kAXButtonRole,kAXPopUpButtonRole,"AXGroup","AXStaticText","AXImage","AXGenericElement","AXList","AXTab","AXHeading","AXCell"].contains(r) else { return false }
                     var cur:AXUIElement? = element
                     for _ in 0..<24 {
                         guard let c = cur else { break }
@@ -766,7 +766,8 @@ final class WhaleEvents {
             let escape=type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode)==53
             let isClick=type == .leftMouseDown || type == .rightMouseDown
             if disabled || event.getIntegerValueField(.eventSourceUserData) != WhaleEvents.tag {
-                if let ticket=monitor.state.interruptionTicket(isEscape:escape,force:disabled,isClick:isClick,location:event.location,liveTap:true) {
+                let clickOnTarget: Bool? = isClick ? monitor.state.backgroundClickTargetsWindow(at: event.location) : nil
+                if let ticket=monitor.state.interruptionTicket(isEscape:escape,force:disabled,isClick:isClick,location:event.location,isClickOnTarget:clickOnTarget,liveTap:true) {
                     let shouldMarkUserStop = !disabled
                     // Never block the system event-tap thread on AX dispatch or
                     // cleanup. A later explicit resume invalidates an old ticket.

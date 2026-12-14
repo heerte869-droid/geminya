@@ -93,11 +93,12 @@ final class SafetyState: @unchecked Sendable {
     private var inputScopeGeneration:UInt64=0
     private var rawInputGeneration:UInt64?
     private var backgroundTargetFrame:CGRect?
+    private var backgroundTargetWindowID:CGWindowID?
     private var activeOperations:Int=0
     private var overlayVisible:Bool=false
     // Called with the safety lock held; the event tap reads only this short lock.
     private func resetInputScope() {
-        inputScopeLock.lock();inputScopeGeneration=_generation;rawInputGeneration=nil;backgroundTargetFrame=nil;inputScopeLock.unlock()
+        inputScopeLock.lock();inputScopeGeneration=_generation;rawInputGeneration=nil;backgroundTargetFrame=nil;backgroundTargetWindowID=nil;inputScopeLock.unlock()
     }
     func beginOperation() {
         inputScopeLock.lock();activeOperations+=1;inputScopeLock.unlock()
@@ -108,16 +109,29 @@ final class SafetyState: @unchecked Sendable {
     func setOverlayVisible(_ visible:Bool) {
         inputScopeLock.lock();overlayVisible=visible;inputScopeLock.unlock()
     }
-    func beginRawInput(_ expected:UInt64,backgroundFrame:CGRect?=nil) throws {
+    func beginRawInput(_ expected:UInt64,backgroundFrame:CGRect?=nil,backgroundWindowID:CGWindowID?=nil) throws {
         lock.lock();defer{lock.unlock()}
         guard !_paused,expected==_generation else {throw NativeError("cancelled","Raw input was invalidated")}
-        inputScopeLock.lock();rawInputGeneration=expected;backgroundTargetFrame=backgroundFrame;inputScopeLock.unlock()
+        inputScopeLock.lock();rawInputGeneration=expected;backgroundTargetFrame=backgroundFrame;backgroundTargetWindowID=backgroundWindowID;inputScopeLock.unlock()
     }
     func endRawInput(_ expected:UInt64) {
         inputScopeLock.lock();defer{inputScopeLock.unlock()}
-        if rawInputGeneration==expected {rawInputGeneration=nil;backgroundTargetFrame=nil}
+        if rawInputGeneration==expected {rawInputGeneration=nil;backgroundTargetFrame=nil;backgroundTargetWindowID=nil}
     }
-    func interruptionTicket(isEscape:Bool,force:Bool=false,isClick:Bool=false,location:CGPoint?=nil,liveTap:Bool=false)->UInt64? {
+    // Check whether a physical click at `location` actually hits the visible surface of the
+    // background target window rather than an overlapping foreground window sitting above it.
+    func backgroundClickTargetsWindow(at location:CGPoint) -> Bool? {
+        inputScopeLock.lock()
+        let active = rawInputGeneration == inputScopeGeneration
+        let frame = backgroundTargetFrame
+        let wid = backgroundTargetWindowID
+        inputScopeLock.unlock()
+        guard active, let frame else { return nil }
+        guard frame.contains(location) else { return false }
+        guard let wid else { return true }
+        return isTopmostNormalWindow(at: location, expectedWindowID: wid)
+    }
+    func interruptionTicket(isEscape:Bool,force:Bool=false,isClick:Bool=false,location:CGPoint?=nil,isClickOnTarget:Bool?=nil,liveTap:Bool=false)->UInt64? {
         inputScopeLock.lock();defer{inputScopeLock.unlock()}
         if liveTap {
             if force {
@@ -132,10 +146,13 @@ final class SafetyState: @unchecked Sendable {
         }
         guard rawInputGeneration==inputScopeGeneration else { return nil }
         if let bgFrame=backgroundTargetFrame {
-            // In background SkyLight mode, let the human freely type and move the mouse
-            // in other foreground apps; only Escape or a physical click inside the target
-            // background window interrupts.
-            if isClick,let pt=location,bgFrame.contains(pt) { return inputScopeGeneration }
+            // In background SkyLight mode, let the human freely type, move, and click inside
+            // other foreground windows (even when overlapping the background target); only
+            // Escape or a physical click landing directly on the visible target window interrupts.
+            if isClick {
+                if let hit = isClickOnTarget { return hit ? inputScopeGeneration : nil }
+                if let pt=location,bgFrame.contains(pt) { return inputScopeGeneration }
+            }
             return nil
         }
         return inputScopeGeneration
@@ -461,6 +478,28 @@ func backgroundPlaybackLayout() -> [String:Any] {
     return ["left":Int(ceil(best.x)),"top":Int(ceil(best.y)),"width":Int(size.width),"height":Int(size.height),"exposedEstimate":highest>0]
 }
 
+func isTopmostNormalWindow(at point: CGPoint, expectedWindowID: CGWindowID) -> Bool {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return true
+    }
+    let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
+    for info in list {
+        let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer != 0 { continue }
+        let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? -1
+        if ownerPID == selfPID { continue }
+        let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+        if alpha <= 0.01 { continue }
+        guard let b = info[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: b as CFDictionary),
+              rect.width > 1, rect.height > 1,
+              rect.contains(point) else { continue }
+        let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+        return CGWindowID(num) == expectedWindowID
+    }
+    return false
+}
+
 final class NativeEngine: @unchecked Sendable {
     let state=SafetyState()
     let cache=SnapshotStore()
@@ -671,8 +710,8 @@ final class NativeEngine: @unchecked Sendable {
         if requested==nil, let focus=ax(root,kAXFocusedWindowAttribute),let found=candidates.first(where:{CFEqual($0.element,focus)}) { return found }
         throw NativeError("window_unavailable","No unique matching AX/WindowServer window; specify a current windowId")
     }
-    func revalidate(_ s:SnapshotRecord, element:ElementRecord?=nil) throws -> WindowTarget {
-        try state.check(s.generation)
+    func revalidate(_ s:SnapshotRecord, element:ElementRecord?=nil, allowPaused:Bool=false) throws -> WindowTarget {
+        if allowPaused { try state.checkGeneration(s.generation) } else { try state.check(s.generation) }
         guard millis()-s.at<=120000 else { throw NativeError("stale_snapshot","Snapshot expired") }
         let t=try target(s.bundle,s.windowID)
         let sameSize = abs(t.frame.width-s.frame.width)<0.5 && abs(t.frame.height-s.frame.height)<0.5
@@ -735,8 +774,8 @@ final class NativeEngine: @unchecked Sendable {
         }
         return t
     }
-    func observe(_ p:[String:Any],generation:UInt64) throws -> [String:Any] {
-        try state.check(generation)
+    func observe(_ p:[String:Any],generation:UInt64,allowPaused:Bool=false) throws -> [String:Any] {
+        if allowPaused { try state.checkGeneration(generation) } else { try state.check(generation) }
         let bundle=try str(p,"bundleId",max:255)
         let window:CGWindowID? = p["windowId"] == nil ? nil : CGWindowID(try boundedInt(p["windowId"],0,1,Int(UInt32.max)))
         let t=try target(bundle,window)
@@ -753,7 +792,7 @@ final class NativeEngine: @unchecked Sendable {
         var queue:[(AXUIElement,Int,[Int])]=[(t.element,0,[])]
         var visited=AXIdentitySet(); var cursor=0
         while cursor<queue.count {
-            try state.check(generation)
+            if allowPaused { try state.checkGeneration(generation) } else { try state.check(generation) }
             let (e,depth,path)=queue[cursor]; cursor+=1
             if !visited.insert(e) {continue}
             if cursor>traversalLimit || tree.count>=maxNodes { truncated=true; break }
@@ -843,13 +882,13 @@ final class NativeEngine: @unchecked Sendable {
         }
         guard processStartIdentity(for:t.app)==processIdentity else {throw NativeError("stale_snapshot","Target process changed during observation")}
         let rec=SnapshotRecord(id:snapshotID,bundle:bundle,pid:t.app.processIdentifier,processStart:processIdentity,windowID:t.id,window:t.element,frame:t.frame,generation:generation,at:millis(),elements:elements,secure:secure,complete:complete && !truncated,tree:tree,deniedOrigins:denied,maxNodes:maxNodes,maxDepth:maxDepth)
-        _=try revalidate(rec)
-        cache.put(rec)
+        _=try revalidate(rec,allowPaused:allowPaused)
+        if !state.paused { cache.put(rec) }
         var warnings:[String]=[]
         if truncated { warnings.append("AX traversal was truncated; narrow the observation before acting.") }
         if secure { warnings.append("Secure fields were redacted; images and OCR for this window are denied.") }
         if !complete { warnings.append("AX observation is incomplete; images and OCR are denied.") }
-        var out:[String:Any]=["snapshotId":snapshotID,"observedAt":rec.at,"bundleId":bundle,"pid":Int(rec.pid),"windowId":Int(t.id),"frame":rectJSON(t.frame),"frontmost":t.app.isActive,"tree":tree,"treeComplete":rec.complete,"truncated":truncated,"warnings":warnings,"generation":generation,"source":"accessibility"]
+        var out:[String:Any]=["snapshotId":snapshotID,"observedAt":rec.at,"bundleId":bundle,"pid":Int(rec.pid),"windowId":Int(t.id),"frame":rectJSON(t.frame),"frontmost":t.app.isActive,"paused":state.paused,"tree":tree,"treeComplete":rec.complete,"truncated":truncated,"warnings":warnings,"generation":generation,"source":"accessibility"]
         let started=Date(timeIntervalSince1970:Double(rec.processStart.seconds)+Double(rec.processStart.microseconds)/1_000_000)
         out["processStart"]=ISO8601DateFormatter().string(from:started);out["processIdentitySource"]="kernel"
         if p["diff"] as? Bool == true,let old=lastTrees[bundle] {
@@ -861,7 +900,8 @@ final class NativeEngine: @unchecked Sendable {
         if p["screenshot"] as? Bool == true || p["ocr"] as? Bool == true {
             guard !rec.secure,rec.complete else { cache.consume(rec.id); throw NativeError("secure_capture_denied","Cannot prove a complete secure-field-free window; image/OCR refused") }
             let capture=try captureWindow(rec)
-            try state.check(generation); _=try revalidate(rec)
+            if allowPaused { try state.checkGeneration(generation) } else { try state.check(generation) }
+            _=try revalidate(rec,allowPaused:allowPaused)
             if p["screenshot"] as? Bool == true { out["image"]=capture.image }
             if p["ocr"] as? Bool == true { out["ocr"]=try recognize(capture.pngData,frame:rec.frame) }
         }
@@ -1017,7 +1057,9 @@ func inputInterruptionSelfTest() throws -> Int {
     try expect(state.interruptionTicket(isEscape:true,liveTap:true) != nil,"Escape while cursor overlay is visible immediately interrupts")
     state.setOverlayVisible(false)
     let rawGen=state.generation
-    try state.beginRawInput(rawGen,backgroundFrame:bgRect)
+    try state.beginRawInput(rawGen,backgroundFrame:bgRect,backgroundWindowID:CGWindowID(42))
+    try expect(state.interruptionTicket(isEscape:false,isClick:true,location:CGPoint(x:bgRect.midX,y:bgRect.midY),isClickOnTarget:false,liveTap:true) == nil,"click on overlapping foreground window above background target does not falsely pause")
+    try expect(state.interruptionTicket(isEscape:false,isClick:true,location:CGPoint(x:bgRect.midX,y:bgRect.midY),isClickOnTarget:true,liveTap:true) != nil,"direct click on visible background target window interrupts immediately")
     let forceTicket=state.interruptionTicket(isEscape:false,force:true,liveTap:true)!
     try expect(state.interruptIfCurrent(forceTicket,userStop:false) && state.paused && !state.isUserStopped,"system tap disable pauses raw input safely without latching userStopped")
     try state.resume(automatic:true)

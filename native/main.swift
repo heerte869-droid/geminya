@@ -100,8 +100,13 @@ func process(_ request:[String:Any]) {
         let dispatchAtStart=engine.state.dispatchCount
         do {
             var result:[String:Any]
+            let allowPausedObserve = method == "observe" && (params["allowPaused"] as? Bool == true)
             if ["apps.list","apps.find","windows.list","observe","app.open","action"].contains(method) {
-                try engine.state.check(admittedGeneration)
+                if allowPausedObserve {
+                    try engine.state.checkGeneration(admittedGeneration)
+                } else {
+                    try engine.state.check(admittedGeneration)
+                }
                 if let bundle=params["bundleId"] as? String {try safeBundle(bundle, mode: engine.permissionMode)}
             }
             switch method {
@@ -140,7 +145,7 @@ func process(_ request:[String:Any]) {
             case "windows.list":
                 try engine.state.check(admittedGeneration)
                 result=try engine.windows(str(params,"bundleId",max:255),denied:engine.deniedOrigins(params))
-            case "observe":result=try engine.observe(params,generation:admittedGeneration)
+            case "observe":result=try engine.observe(params,generation:admittedGeneration,allowPaused:allowPausedObserve)
             case "revalidate":
                 _=try engine.validatedSnapshot(params,generation:admittedGeneration)
                 result=["valid":true,"generation":admittedGeneration]

@@ -193,6 +193,11 @@ export const TOOLS = [
           type: 'string',
           description: 'Optional case-insensitive substring filter across title/desc/placeholder/value for surgical lookups.',
         },
+        compact: {
+          type: 'boolean',
+          description:
+            'When true, returns a minimal flat `elements` tuple array ([ref, role, label, frame, valuePreview]) omitting empty fields and verbose metadata to cut token usage by ~80% on large Electron windows. Allowed even while paused (read-only).',
+        },
       },
       additionalProperties: false,
     },
@@ -295,6 +300,19 @@ export const TOOLS = [
           },
           additionalProperties: false,
         },
+        assertTarget: {
+          type: 'object',
+          description:
+            'Optional precondition guard verified against the target window snapshot before dispatching step 0 (e.g. {role: "AXPopUpButton", title: "Session Name"}). Aborts with assertion_failed before any input if unmatched, preventing cross-session mis-sends in Electron apps.',
+          properties: {
+            role: { type: 'string' },
+            title: { type: 'string' },
+            desc: { type: 'string' },
+            contains: { type: 'string' },
+            index: { type: 'number', description: 'Optional 0-based match index.' },
+          },
+          additionalProperties: false,
+        },
         interactiveOnly: {
           type: 'boolean',
           description: 'Filter returned post-action snapshot tree to interactive controls.',
@@ -303,6 +321,10 @@ export const TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description: 'Optional allowlist of AX roles for the returned post-action snapshot.',
+        },
+        compact: {
+          type: 'boolean',
+          description: 'When true, returns the post-action snapshot in compact flat tuple format (`elements`).',
         },
         x: { type: 'number' },
         y: { type: 'number' },
@@ -677,7 +699,7 @@ const SERVER_INSTRUCTIONS = [
   'Geminya (Starlight Cursor) controls the user\'s signed-in Chrome browser tabs and native macOS apps in the background without stealing foreground focus.',
   'When a task involves GUI steps on signed-in web apps (clicking, configuring, filling forms, uploading local files, replying) or macOS desktop apps, proactively complete those steps with chrome_* / native_* tools instead of stopping to write manual click instructions.',
   'For web file uploads, use chrome_action(action="upload", ref|target, filePath|filePaths) to inject up to 6 local files (<= 680 KiB total) directly into <input type="file"> in the background rather than stopping at an OS file picker.',
-  'Use chrome_observe filters (roles, contains, inViewportOnly, includeText=false) and chrome_action(action="batch") with semantic target for fast, drift-free execution. Always keep active=false unless the user explicitly asks to focus a tab.',
+  'Use chrome_observe filters (roles, contains, inViewportOnly, includeText=false), native_observe(compact=true, interactiveOnly=true), and native_action(assertTarget=...) for fast, drift-free, cross-session-safe execution. Read-only native_observe remains available even when paused. Always keep active=false unless the user explicitly asks to focus a tab.',
   'Pause and hand off to the user only for passwords/login, OTP/2FA, CAPTCHAs, payments, OS security prompts, or unapproved irreversible actions.',
 ].join(' ');
 
