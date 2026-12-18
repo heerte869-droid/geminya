@@ -333,3 +333,337 @@ test('Real Chrome headless: Shadow DOM multi-line contenteditable fill, Meta+Ent
     server.close();
   }
 });
+
+test('chromeAction upload automatically streams >512 KiB .pptx and .mp4 files in <=900 KiB chunks and aborts cleanly on failure', async () => {
+  const tree = [{ ref: '44', role: 'button', title: 'Upload Materials', rect: { x: 100, y: 200, w: 180, h: 40 } }];
+  const { coord, bridge, tmpDir } = await makeCoordinator(tree);
+  try {
+    const pptxSize = 2 * 1024 * 1024 + 300 * 1024; // 2.3 MiB -> 5 chunks
+    const mp4Size = 1 * 1024 * 1024 + 400 * 1024; // 1.4 MiB -> 3 chunks
+    const pptxBuf = Buffer.alloc(pptxSize, 0x50);
+    pptxBuf.write('PK\x03\x04PPTX_HEAD', 0, 'latin1');
+    pptxBuf.write('PPTX_TAIL_OK', pptxSize - 12, 'latin1');
+    const mp4Buf = Buffer.alloc(mp4Size, 0x4d);
+    mp4Buf.write('\x00\x00\x00\x18ftypmp42', 0, 'latin1');
+    mp4Buf.write('MP4_TAIL_OK!', mp4Size - 12, 'latin1');
+
+    const pptxPath = path.join(tmpDir, 'PD-S0355+张景茜+BP.pptx');
+    const mp4Path = path.join(tmpDir, 'PD-S0355+张景茜.mp4');
+    await fs.writeFile(pptxPath, pptxBuf);
+    await fs.writeFile(mp4Path, mp4Buf);
+
+    await coord.chromeObserve({ includeText: false });
+    await coord.chromeAction({
+      action: 'upload',
+      ref: '44',
+      filePaths: [pptxPath, mp4Path],
+    });
+
+    const beginCall = bridge.sent.find((x) => x.op === 'uploadStageBegin');
+    const chunkCalls = bridge.sent.filter((x) => x.op === 'uploadStageChunk');
+    const commitCall = bridge.sent.find((x) => x.op === 'upload');
+
+    assert.ok(beginCall, 'uploadStageBegin must be sent for >512 KiB uploads');
+    assert.equal(beginCall.payload.files.length, 2);
+    assert.equal(
+      beginCall.payload.files[0].fileMime,
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    );
+    assert.equal(beginCall.payload.files[0].chunkCount, 5);
+    assert.equal(beginCall.payload.files[1].fileMime, 'video/mp4');
+    assert.equal(beginCall.payload.files[1].chunkCount, 3);
+    assert.equal(chunkCalls.length, 8);
+
+    // Every single Native Messaging frame must stay strictly below MAX_HOST_TO_EXT_FRAME (900 KiB)
+    for (const c of chunkCalls) {
+      const frameBytes = Buffer.byteLength(JSON.stringify(c), 'utf8');
+      assert.ok(frameBytes <= 900 * 1024, `chunk frame ${frameBytes} exceeded 900 KiB limit`);
+    }
+
+    // Reconstruct both files from transmitted chunks and verify exact byte-for-byte integrity
+    const rePptx = Buffer.concat(
+      chunkCalls.filter((c) => c.payload.fileIndex === 0).map((c) => Buffer.from(c.payload.chunkBase64, 'base64')),
+    );
+    const reMp4 = Buffer.concat(
+      chunkCalls.filter((c) => c.payload.fileIndex === 1).map((c) => Buffer.from(c.payload.chunkBase64, 'base64')),
+    );
+    assert.equal(Buffer.compare(rePptx, pptxBuf), 0, 'streamed .pptx bytes must match source exactly');
+    assert.equal(Buffer.compare(reMp4, mp4Buf), 0, 'streamed .mp4 bytes must match source exactly');
+
+    assert.ok(commitCall, 'final upload commit must be sent');
+    assert.equal(commitCall.payload.uploadId, beginCall.payload.uploadId);
+    assert.equal(commitCall.payload.fileBase64, undefined, 'streamed upload commit must not inline fileBase64');
+    assert.equal(commitCall.payload.files, undefined, 'streamed upload commit must not inline files');
+
+    // Mid-stream failure must trigger uploadStageAbort cleanup
+    const origRequest = bridge.request.bind(bridge);
+    bridge.sent.length = 0;
+    bridge.request = async (op, payload) => {
+      if (op === 'uploadStageChunk' && payload.chunkIndex === 2) {
+        throw new Error('simulated_chunk_failure');
+      }
+      return origRequest(op, payload);
+    };
+    await assert.rejects(
+      () => coord.chromeAction({ action: 'upload', ref: '44', filePath: pptxPath }),
+      /simulated_chunk_failure/,
+    );
+    const abortCall = bridge.sent.find((x) => x.op === 'uploadStageAbort');
+    assert.ok(abortCall, 'uploadStageAbort must fire when mid-stream chunk fails');
+
+    // Unreloaded old extension must surface friendly extension_reload_required error
+    bridge.request = async (op, payload) => {
+      if (op === 'uploadStageBegin') {
+        throw new Error('不支持的操作: uploadStageBegin');
+      }
+      return origRequest(op, payload);
+    };
+    await assert.rejects(
+      () => coord.chromeAction({ action: 'upload', ref: '44', filePath: pptxPath }),
+      (err) => err?.code === 'extension_reload_required',
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Real Chrome headless: 13 MiB .pptx + 40.5 MiB .mp4 chunked streaming upload & multi-input accept disambiguation', async (t) => {
+  const src = await fs.readFile(PAGE_JS, 'utf8');
+  const executableSrc = src.replace(/^export\s+async\s+function\s+operate/m, 'async function operate');
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    });
+  } catch {
+    t.skip('Google Chrome executable unavailable');
+    return;
+  }
+
+  // Mirrors real-world submission form where both *6 slides and *7 video trigger buttons
+  // share one ancestor form with both hidden <input type="file"> mounted together (React/portal style)
+  const html = `
+    <!doctype html>
+    <html>
+      <body>
+        <form id="submission-form">
+          <div class="field-group" style="padding:16px;margin-bottom:24px;">
+            <label>*6 商业计划书 (*格式: pdf、ppt、pptx)</label>
+            <div class="uploader-box">
+              <button id="btn-ppt" type="button" style="width:160px;height:40px;">选择BP文件</button>
+            </div>
+          </div>
+          <div class="field-group" style="padding:16px;">
+            <label>*7 路演视频 (*格式: mov、mp4、wmv)</label>
+            <div class="uploader-box">
+              <button id="btn-mp4" type="button" style="width:160px;height:40px;">选择视频文件</button>
+            </div>
+          </div>
+          <div id="shared-hidden-inputs" style="display:none">
+            <input id="input-mp4" type="file" accept=".mov,.mp4,.wmv" />
+            <input id="input-ppt" type="file" accept=".pdf,.ppt,.pptx" />
+          </div>
+        </form>
+        <script>
+          window.__uploaded = { ppt: null, mp4: null };
+          document.getElementById('input-ppt').addEventListener('change', (e) => {
+            const f = e.target.files?.[0];
+            window.__uploaded.ppt = f ? { name: f.name, size: f.size, type: f.type } : null;
+          });
+          document.getElementById('input-mp4').addEventListener('change', (e) => {
+            const f = e.target.files?.[0];
+            window.__uploaded.mp4 = f ? { name: f.name, size: f.size, type: f.type } : null;
+          });
+        </script>
+      </body>
+    </html>
+  `;
+
+  const server = http.createServer((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+
+    const obs = await page.evaluate(async (fnSrc) => {
+      const operate = new Function(`${fnSrc}; return operate;`)();
+      return operate({
+        op: 'observe',
+        origin: location.origin,
+        url: location.href,
+        deadline: Date.now() + 10000,
+      });
+    }, executableSrc);
+
+    const btnPpt = obs.tree.find((n) => n.title === '选择BP文件');
+    const btnMp4 = obs.tree.find((n) => n.title === '选择视频文件');
+    assert.ok(btnPpt, 'PPT upload trigger button should be observed');
+    assert.ok(btnMp4, 'MP4 upload trigger button should be observed');
+
+    const CHUNK_SIZE = 512 * 1024;
+    const PPT_CHUNKS = 26; // 13.0 MiB
+    const MP4_CHUNKS = 81; // 40.5 MiB
+
+    // Prepare realistic 512 KiB chunks with unique head/tail markers
+    const pptHead = Buffer.alloc(CHUNK_SIZE, 0x21);
+    pptHead.write('PPTX_START_13M', 0, 'latin1');
+    const pptMid = Buffer.alloc(CHUNK_SIZE, 0x22);
+    const pptTail = Buffer.alloc(CHUNK_SIZE, 0x23);
+    pptTail.write('PPTX_END_13M!!', CHUNK_SIZE - 14, 'latin1');
+
+    const mp4Head = Buffer.alloc(CHUNK_SIZE, 0x31);
+    mp4Head.write('MP4_START_40M!', 0, 'latin1');
+    const mp4Mid = Buffer.alloc(CHUNK_SIZE, 0x32);
+    const mp4Tail = Buffer.alloc(CHUNK_SIZE, 0x33);
+    mp4Tail.write('MP4_END_40M!!!', CHUNK_SIZE - 14, 'latin1');
+
+    const t0 = Date.now();
+    // Helper mirroring worker.js uploadStageBegin + uploadStageChunk inside page world
+    const stageFile = async (uploadId, fileName, fileMime, chunkCount, headB64, midB64, tailB64) => {
+      await page.evaluate(
+        ({ id, fName, fMime, count, chunkSize }) => {
+          const store = (globalThis.__agyStarlightUploadStaging = globalThis.__agyStarlightUploadStaging || new Map());
+          store.set(id, {
+            createdAt: Date.now(),
+            files: [{ fileName: fName, fileMime: fMime, size: count * chunkSize, chunkCount: count, chunks: new Array(count), received: 0 }],
+          });
+        },
+        { id: uploadId, fName: fileName, fMime: fileMime, count: chunkCount, chunkSize: CHUNK_SIZE },
+      );
+      for (let i = 0; i < chunkCount; i += 1) {
+        const b64 = i === 0 ? headB64 : i === chunkCount - 1 ? tailB64 : midB64;
+        await page.evaluate(
+          ({ id, cIdx, data }) => {
+            const file = globalThis.__agyStarlightUploadStaging.get(id).files[0];
+            const bin = atob(data);
+            const bytes = new Uint8Array(bin.length);
+            for (let k = 0; k < bin.length; k += 1) bytes[k] = bin.charCodeAt(k);
+            if (!file.chunks[cIdx]) file.received += 1;
+            file.chunks[cIdx] = bytes;
+          },
+          { id: uploadId, cIdx: i, data: b64 },
+        );
+      }
+    };
+
+    await stageFile(
+      'up-ppt-13m',
+      'PD-S0355+张景茜+BP.pptx',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      PPT_CHUNKS,
+      pptHead.toString('base64'),
+      pptMid.toString('base64'),
+      pptTail.toString('base64'),
+    );
+
+    const pptCommit = await page.evaluate(
+      async ({ fnSrc, snapshotId, ref }) => {
+        const operate = new Function(`${fnSrc}; return operate;`)();
+        return operate({
+          op: 'upload',
+          ref,
+          uploadId: 'up-ppt-13m',
+          snapshotId,
+          origin: location.origin,
+          url: location.href,
+          deadline: Date.now() + 30000,
+          showCursor: false,
+          shareKey: 'test',
+          callId: 'c-ppt',
+        });
+      },
+      { fnSrc: executableSrc, snapshotId: obs.snapshotId, ref: btnPpt.ref },
+    );
+
+    await stageFile(
+      'up-mp4-40m',
+      'PD-S0355+张景茜.mp4',
+      'video/mp4',
+      MP4_CHUNKS,
+      mp4Head.toString('base64'),
+      mp4Mid.toString('base64'),
+      mp4Tail.toString('base64'),
+    );
+
+    const obs2 = await page.evaluate(async (fnSrc) => {
+      const operate = new Function(`${fnSrc}; return operate;`)();
+      return operate({
+        op: 'observe',
+        origin: location.origin,
+        url: location.href,
+        deadline: Date.now() + 10000,
+      });
+    }, executableSrc);
+    const btnMp4Fresh = obs2.tree.find((n) => n.title === '选择视频文件');
+    assert.ok(btnMp4Fresh, 'MP4 upload trigger button should be observed on second snapshot');
+
+    const mp4Commit = await page.evaluate(
+      async ({ fnSrc, snapshotId, ref }) => {
+        const operate = new Function(`${fnSrc}; return operate;`)();
+        return operate({
+          op: 'upload',
+          ref,
+          uploadId: 'up-mp4-40m',
+          snapshotId,
+          origin: location.origin,
+          url: location.href,
+          deadline: Date.now() + 30000,
+          showCursor: false,
+          shareKey: 'test',
+          callId: 'c-mp4',
+        });
+      },
+      { fnSrc: executableSrc, snapshotId: obs2.snapshotId, ref: btnMp4Fresh.ref },
+    );
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(pptCommit.uploaded, true, `pptCommit failed: ${JSON.stringify(pptCommit)}`);
+    assert.equal(pptCommit.streamed, true);
+    assert.equal(pptCommit.size, PPT_CHUNKS * CHUNK_SIZE);
+
+    assert.equal(mp4Commit.uploaded, true, `mp4Commit failed: ${JSON.stringify(mp4Commit)}`);
+    assert.equal(mp4Commit.streamed, true);
+    assert.equal(mp4Commit.size, MP4_CHUNKS * CHUNK_SIZE);
+
+    const verify = await page.evaluate(async () => {
+      const fPpt = document.getElementById('input-ppt').files[0];
+      const fMp4 = document.getElementById('input-mp4').files[0];
+      const readEdge = async (file, start, end) => new TextDecoder().decode(await file.slice(start, end).arrayBuffer());
+      return {
+        uploaded: window.__uploaded,
+        stagingSize: globalThis.__agyStarlightUploadStaging?.size ?? -1,
+        pptHead: await readEdge(fPpt, 0, 14),
+        pptTail: await readEdge(fPpt, fPpt.size - 14, fPpt.size),
+        mp4Head: await readEdge(fMp4, 0, 14),
+        mp4Tail: await readEdge(fMp4, fMp4.size - 14, fMp4.size),
+      };
+    });
+
+    assert.deepEqual(verify.uploaded.ppt, {
+      name: 'PD-S0355+张景茜+BP.pptx',
+      size: 13 * 1024 * 1024,
+      type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+    assert.deepEqual(verify.uploaded.mp4, {
+      name: 'PD-S0355+张景茜.mp4',
+      size: 40.5 * 1024 * 1024,
+      type: 'video/mp4',
+    });
+    assert.equal(verify.pptHead, 'PPTX_START_13M');
+    assert.equal(verify.pptTail, 'PPTX_END_13M!!');
+    assert.equal(verify.mp4Head, 'MP4_START_40M!');
+    assert.equal(verify.mp4Tail, 'MP4_END_40M!!!');
+    assert.equal(verify.stagingSize, 0, 'staging map must be empty after commit (zero memory leak)');
+    t.diagnostic(`Real Chrome 13.0 MiB .pptx + 40.5 MiB .mp4 streamed & committed in ${elapsedMs}ms`);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});

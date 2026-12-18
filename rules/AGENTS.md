@@ -9,9 +9,9 @@ When the Geminya (`agy-starlight-cursor`) plugin is active, follow these default
 1. **Finish the last mile instead of handing back manual click instructions**:
    - If the task touches a web app where the user is already signed in on their local Chrome (e.g., Gemini web, GitHub, HuggingFace, Bilibili, Zhihu, cloud/SaaS consoles) or a native macOS app, proactively complete the clicks, form fills, settings updates, and uploads in the background via `chrome_*` / `native_*` tools.
    - Do **not** stop halfway with "now open X and click Upload yourself" when the step can be completed safely in the background.
-2. **Never stall on web file uploads**:
-   - To upload local files (e.g., `.zip`, `.md`, `.png`, `.jpg`, `.pdf`, combined `<= 680 KiB`, up to 6 files) to a web page, call `chrome_action(action: "upload", ref | target, filePath | filePaths)` directly to inject the file(s) into `<input type="file">` in the background.
-   - Do not trigger a macOS file picker (`NSOpenPanel`) and ask the user to pick the file unless the page has no accessible `<input type="file">` or the payload exceeds `680 KiB`.
+2. **Never stall on web file uploads (small or large)**:
+   - To upload local files (e.g., `.pptx`, `.pdf`, `.mp4`, `.mov`, `.zip`, `.md`, `.png`, `.jpg`, `.docx`, `.xlsx`, up to 6 files, combined `<= 250 MiB`) to a web page, call `chrome_action(action: "upload", ref | target, filePath | filePaths)` directly to inject the file(s) into `<input type="file">` in the background (files over `512 KiB` automatically use 512 KiB chunked streaming without needing CDP).
+   - Do not trigger a macOS file picker (`NSOpenPanel`) and ask the user to pick the file unless the page has no accessible `<input type="file">` or the payload exceeds `250 MiB`.
 3. **Choose the right surface and stay non-disruptive**:
    - Prefer the standalone Chrome extension (`chrome_state` -> `chrome_open_tab { active: false }` / `chrome_observe` -> `chrome_action`) over Electron wrappers or an unauthenticated isolated browser whenever the user's real Chrome session is available.
    - Never steal foreground window focus (`active: false`, never `osascript activate` behind the user's back).

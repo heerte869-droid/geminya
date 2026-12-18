@@ -36,9 +36,9 @@ When the user wants to configure cursor size, artwork variant (`large` / `mini`)
    - Use `chrome_action` with `click`, `doubleClick`, `hover`, `fill`, `type`, `press` (supports modifier chords such as `Meta+Enter`, `Ctrl+Enter`, `Shift+Enter`), `selectOption`, `setChecked`, `scroll`, `submit`, `follow`, `navigate`, `back`, `forward`, `reload`, `upload`, `openLinkTab`, `listTaskTabs`, `selectTaskTab`, `closeTaskTab`, `listAllTabs`, `attachTab`, `wait`, or `batch`.
    - Prefer semantic `target: { role?, title?, contains?, index? }` (0-based `index`) alongside or instead of raw numeric `ref` when controls may re-index after DOM updates.
    - Use `action: "batch"` with `steps: [...]` (up to 12 steps, including `wait` and semantic `target`) for consecutive form fills and clicks in one round-trip; `batch` automatically tracks `refHint` drift and syncs CodeMirror 5 / Draft.js editors.
-5. **Pure-background web file upload (no OS file picker)**:
-   - Never stop at an "Upload" button expecting the user to deal with a macOS `NSOpenPanel`.
-   - Call `chrome_action(action: "upload", ref | target, filePath)` for a single file or `filePaths: [...]` for up to 6 local files (combined `<= 680 KiB`). The content script pierces open Shadow DOM boundaries upward and downward to locate `<input type="file">` and injects the `FileList` cleanly in the background.
+5. **Pure-background web file upload (small & large files up to 250 MiB, no OS file picker or CDP)**:
+   - Never stop at an "Upload" button expecting the user to deal with a macOS `NSOpenPanel` — even for large `.pptx`, `.pdf`, `.mp4`, `.mov`, or `.zip` files.
+   - Call `chrome_action(action: "upload", ref | target, filePath)` for a single file or `filePaths: [...]` for up to 6 local files (combined `<= 250 MiB`). Files above `512 KiB` automatically stream in `512 KiB` chunks into the tab's isolated staging store and assemble zero-copy `File` objects. The content script pierces open Shadow DOM boundaries upward and downward, disambiguates multiple upload fields in the same form by `accept` extension/MIME and geometric proximity, and injects the `FileList` cleanly in the background.
 
 ## macOS Native App Workflow
 

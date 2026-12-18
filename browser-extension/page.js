@@ -1034,70 +1034,169 @@ export async function operate(input) {
         return { fieldVerified: el.isConnected && el.value === nextValue, changed: true };
       }
       case 'upload': {
-        const fileList = Array.isArray(input.files) && input.files.length
-          ? input.files
-          : typeof input.fileBase64 === 'string' && input.fileBase64 && typeof input.fileName === 'string'
-            ? [{ fileName: input.fileName, fileMime: input.fileMime, fileBase64: input.fileBase64 }]
-            : [];
-        if (!fileList.length) {
-          throw new Error('请提供要上传的文件内容与文件名');
-        }
-        const findFileInput = (rootEl) => {
-          if (!rootEl) return null;
-          if (rootEl instanceof HTMLInputElement && rootEl.type === 'file') return rootEl;
-          const directDeep = queryAllDeep(rootEl, 'input[type="file"]', 6, 1500);
-          if (directDeep.length === 1) return directDeep[0];
-          const lbl = rootEl.closest?.('label');
-          if (lbl) {
-            if (lbl.control instanceof HTMLInputElement && lbl.control.type === 'file') return lbl.control;
-            const inLbl = queryAllDeep(lbl, 'input[type="file"]', 4, 500);
-            if (inLbl.length === 1) return inLbl[0];
-          }
-          const parentOrHost = (node) => {
-            if (!node) return null;
-            if (node.parentElement) return node.parentElement;
-            const r = node.getRootNode?.();
-            return r && r.host ? r.host : null;
-          };
-          let cur = parentOrHost(rootEl);
-          for (let i = 0; i < 4 && cur; i += 1) {
-            const found = queryAllDeep(cur, 'input[type="file"]', 6, 1500);
-            if (found.length === 1) return found[0];
-            cur = parentOrHost(cur);
-          }
-          return null;
-        };
-        const fileInput = findFileInput(el);
-        if (!fileInput) {
-          throw new Error('未在目标控件附近找到文件上传输入框 (<input type="file">)');
-        }
-        const dt = new DataTransfer();
+        const stagedStore = globalThis.__agyStarlightUploadStaging;
+        const stagedEntry =
+          typeof input.uploadId === 'string' && input.uploadId ? stagedStore?.get(input.uploadId) : null;
+        let builtFiles = [];
         let totalSize = 0;
         const fileNames = [];
-        for (const item of fileList) {
-          const bin = atob(item.fileBase64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-          totalSize += bytes.length;
-          fileNames.push(item.fileName);
-          dt.items.add(
-            new File([bytes], item.fileName, {
-              type: item.fileMime || 'application/octet-stream',
-              lastModified: Date.now(),
-            })
-          );
+        let streamed = false;
+        try {
+          if (typeof input.uploadId === 'string' && input.uploadId) {
+            if (!stagedEntry || !Array.isArray(stagedEntry.files) || !stagedEntry.files.length) {
+              throw new Error('大文件分片缓冲区不存在或已过期，请重新上传');
+            }
+            streamed = true;
+            for (const f of stagedEntry.files) {
+              if (!Array.isArray(f.chunks) || f.received !== f.chunkCount || f.chunks.some((c) => !c)) {
+                throw new Error(`文件分片不完整 (${f.fileName}: ${f.received}/${f.chunkCount})`);
+              }
+              let fSize = 0;
+              for (const c of f.chunks) fSize += c.byteLength;
+              totalSize += fSize;
+              fileNames.push(f.fileName);
+              builtFiles.push(
+                new File(f.chunks, f.fileName, {
+                  type: f.fileMime || 'application/octet-stream',
+                  lastModified: Date.now(),
+                })
+              );
+            }
+          } else {
+            const fileList = Array.isArray(input.files) && input.files.length
+              ? input.files
+              : typeof input.fileBase64 === 'string' && input.fileBase64 && typeof input.fileName === 'string'
+                ? [{ fileName: input.fileName, fileMime: input.fileMime, fileBase64: input.fileBase64 }]
+                : [];
+            if (!fileList.length) {
+              throw new Error('请提供要上传的文件内容与文件名');
+            }
+            for (const item of fileList) {
+              const bin = atob(item.fileBase64);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+              totalSize += bytes.length;
+              fileNames.push(item.fileName);
+              builtFiles.push(
+                new File([bytes], item.fileName, {
+                  type: item.fileMime || 'application/octet-stream',
+                  lastModified: Date.now(),
+                })
+              );
+            }
+          }
+
+          const matchesAccept = (inp, filesArr) => {
+            const raw = String(inp?.getAttribute?.('accept') || '').trim();
+            if (!raw) return null; // neutral (no accept filter)
+            const tokens = raw
+              .split(',')
+              .map((t) => t.trim().toLowerCase())
+              .filter(Boolean);
+            if (!tokens.length) return null;
+            return filesArr.every((file) => {
+              const nameLower = String(file.name || '').toLowerCase();
+              const mimeLower = String(file.type || '').toLowerCase();
+              const dotIdx = nameLower.lastIndexOf('.');
+              const ext = dotIdx >= 0 ? nameLower.slice(dotIdx) : '';
+              return tokens.some((tok) => {
+                if (tok === '*/*') return true;
+                if (tok.startsWith('.')) return ext === tok;
+                if (tok.endsWith('/*')) return mimeLower.startsWith(tok.slice(0, -1));
+                return mimeLower === tok;
+              });
+            });
+          };
+
+          const pickBestFileInput = (candidates, anchorEl) => {
+            if (!candidates || !candidates.length) return null;
+            if (candidates.length === 1) return candidates[0];
+            // 1. Prefer unique explicit `accept` attribute match (crucial when a form has separate
+            //    PPT/PDF and MP4/MOV upload fields inside the same container).
+            const acceptMatched = candidates.filter((c) => matchesAccept(c, builtFiles) === true);
+            if (acceptMatched.length === 1) return acceptMatched[0];
+            const pool = acceptMatched.length > 0 ? acceptMatched : candidates;
+            // 2. Disambiguate by geometric proximity to the targeted button/dropzone.
+            const ar = anchorEl?.getBoundingClientRect?.();
+            if (ar && (ar.width > 0 || ar.height > 0)) {
+              const ax = ar.left + ar.width / 2;
+              const ay = ar.top + ar.height / 2;
+              let best = null;
+              let bestDist = Infinity;
+              for (const cand of pool) {
+                let cr = cand.getBoundingClientRect();
+                if (cr.width === 0 && cr.height === 0 && cand.parentElement) {
+                  cr = cand.parentElement.getBoundingClientRect();
+                }
+                if (cr.width === 0 && cr.height === 0) continue;
+                const d = Math.hypot(cr.left + cr.width / 2 - ax, cr.top + cr.height / 2 - ay);
+                if (d < bestDist) {
+                  bestDist = d;
+                  best = cand;
+                }
+              }
+              if (best) return best;
+            }
+            return null;
+          };
+
+          const findFileInput = (rootEl) => {
+            if (!rootEl) return null;
+            if (rootEl instanceof HTMLInputElement && rootEl.type === 'file') return rootEl;
+            const directDeep = queryAllDeep(rootEl, 'input[type="file"]', 6, 1500);
+            const directPick = pickBestFileInput(directDeep, rootEl);
+            if (directPick) return directPick;
+            const lbl = rootEl.closest?.('label');
+            if (lbl) {
+              if (lbl.control instanceof HTMLInputElement && lbl.control.type === 'file') return lbl.control;
+              const inLbl = queryAllDeep(lbl, 'input[type="file"]', 4, 500);
+              const lblPick = pickBestFileInput(inLbl, rootEl);
+              if (lblPick) return lblPick;
+            }
+            const parentOrHost = (node) => {
+              if (!node) return null;
+              if (node.parentElement) return node.parentElement;
+              const r = node.getRootNode?.();
+              return r && r.host ? r.host : null;
+            };
+            let cur = parentOrHost(rootEl);
+            for (let i = 0; i < 6 && cur; i += 1) {
+              const found = queryAllDeep(cur, 'input[type="file"]', 6, 1500);
+              const picked = pickBestFileInput(found, rootEl);
+              if (picked) return picked;
+              cur = parentOrHost(cur);
+            }
+            // Final fallback for portal-mounted hidden file inputs (unique overall or unique accept match)
+            const allDocInputs = queryAllDeep(document, 'input[type="file"]', 8, 2000);
+            if (allDocInputs.length === 1) return allDocInputs[0];
+            const uniqueDocAccept = allDocInputs.filter((c) => matchesAccept(c, builtFiles) === true);
+            if (uniqueDocAccept.length === 1) return uniqueDocAccept[0];
+            return null;
+          };
+
+          const fileInput = findFileInput(el);
+          if (!fileInput) {
+            throw new Error('未在目标控件附近找到文件上传输入框 (<input type="file">)');
+          }
+          const dt = new DataTransfer();
+          for (const fileObj of builtFiles) dt.items.add(fileObj);
+          attempted = true;
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          fileInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return {
+            uploaded: true,
+            streamed,
+            fileName: fileNames[0],
+            fileNames,
+            size: totalSize,
+            fileCount: fileInput.files?.length || 0,
+          };
+        } finally {
+          if (typeof input.uploadId === 'string' && input.uploadId) {
+            stagedStore?.delete(input.uploadId);
+          }
         }
-        attempted = true;
-        fileInput.files = dt.files;
-        fileInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-        fileInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-        return {
-          uploaded: true,
-          fileName: fileNames[0],
-          fileNames,
-          size: totalSize,
-          fileCount: fileInput.files?.length || 0,
-        };
       }
       case 'press': {
         if (typeof input.key !== 'string' || !input.key) throw new Error('请指定按键名称');

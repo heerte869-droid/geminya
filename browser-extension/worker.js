@@ -21,6 +21,7 @@ const CAPABILITIES = [
   'shadowDom',
   'freeCall',
   'reloadExtension',
+  'chunkedUpload',
 ];
 const HOTSPOTS = {
   large: { x: 0.0764, y: 0.0695 },
@@ -610,6 +611,125 @@ async function execute(m, port) {
     await chrome.tabs.reload(Number(meta.tabId));
     await waitForTabReady(Number(meta.tabId), 5000).catch(() => {});
     return { reloaded: true, requiresObservation: true };
+  }
+  if (m.op === 'uploadStageBegin') {
+    if (m.args.tabId && meta.tabId !== String(m.args.tabId)) {
+      throw new Error('目标标签已变化，请重新观察');
+    }
+    if (m.args.url) {
+      try {
+        const a = new URL(meta.url);
+        const b = new URL(m.args.url);
+        if (a.origin !== b.origin || a.pathname !== b.pathname || a.search !== b.search) {
+          throw new Error('页面已变化，请重新观察');
+        }
+      } catch (e) {
+        if (e.message === '页面已变化，请重新观察') throw e;
+      }
+    }
+    const tabId = Number(meta.tabId);
+    const { uploadId, files } = m.args || {};
+    if (typeof uploadId !== 'string' || !uploadId || !Array.isArray(files) || !files.length) {
+      throw new Error('无效的分片上传初始化参数');
+    }
+    const [row] = await chrome.scripting.executeScript({
+      injectImmediately: true,
+      target: { tabId },
+      world: 'ISOLATED',
+      args: [uploadId, files],
+      func: (id, fileSpecs) => {
+        const key = '__agyStarlightUploadStaging';
+        const store = (globalThis[key] = globalThis[key] || new Map());
+        const now = Date.now();
+        for (const [oldId, entry] of store.entries()) {
+          if (now - (entry?.createdAt || 0) > 300000) store.delete(oldId);
+        }
+        store.set(id, {
+          createdAt: now,
+          files: fileSpecs.map((f) => ({
+            fileName: String(f.fileName || 'file'),
+            fileMime: String(f.fileMime || 'application/octet-stream'),
+            size: Number(f.size) || 0,
+            chunkCount: Number(f.chunkCount) || 0,
+            chunks: new Array(Number(f.chunkCount) || 0),
+            received: 0,
+          })),
+        });
+        return { staged: true, uploadId: id, fileCount: fileSpecs.length };
+      },
+    });
+    if (!row?.result?.staged) throw new Error('初始化页面分片上传缓冲区失败');
+    return row.result;
+  }
+  if (m.op === 'uploadStageChunk') {
+    if (m.args.tabId && meta.tabId !== String(m.args.tabId)) {
+      throw new Error('目标标签已变化，请重新观察');
+    }
+    if (m.args.url) {
+      try {
+        const a = new URL(meta.url);
+        const b = new URL(m.args.url);
+        if (a.origin !== b.origin || a.pathname !== b.pathname || a.search !== b.search) {
+          throw new Error('页面已变化，请重新观察');
+        }
+      } catch (e) {
+        if (e.message === '页面已变化，请重新观察') throw e;
+      }
+    }
+    const tabId = Number(meta.tabId);
+    const { uploadId, fileIndex, chunkIndex, chunkBase64 } = m.args || {};
+    if (
+      typeof uploadId !== 'string' ||
+      !Number.isInteger(fileIndex) ||
+      !Number.isInteger(chunkIndex) ||
+      typeof chunkBase64 !== 'string'
+    ) {
+      throw new Error('无效的分片数据参数');
+    }
+    const [row] = await chrome.scripting.executeScript({
+      injectImmediately: true,
+      target: { tabId },
+      world: 'ISOLATED',
+      args: [uploadId, fileIndex, chunkIndex, chunkBase64],
+      func: (id, fIdx, cIdx, b64) => {
+        const store = globalThis.__agyStarlightUploadStaging;
+        const entry = store?.get(id);
+        const file = entry?.files?.[fIdx];
+        if (!file || cIdx < 0 || cIdx >= file.chunkCount) {
+          return { failure: '分片上传会话不存在或已过期，请重试' };
+        }
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        if (!file.chunks[cIdx]) file.received += 1;
+        file.chunks[cIdx] = bytes;
+        entry.createdAt = Date.now();
+        return { ok: true, received: file.received, chunkCount: file.chunkCount };
+      },
+    });
+    if (!row?.result?.ok) {
+      throw new Error(row?.result?.failure || '写入上传分片失败');
+    }
+    return row.result;
+  }
+  if (m.op === 'uploadStageAbort') {
+    const tabId = Number(meta.tabId);
+    const { uploadId } = m.args || {};
+    if (typeof uploadId === 'string' && uploadId) {
+      await chrome.scripting
+        .executeScript({
+          injectImmediately: true,
+          target: { tabId },
+          world: 'ISOLATED',
+          args: [uploadId],
+          func: (id) => {
+            globalThis.__agyStarlightUploadStaging?.delete(id);
+            return { aborted: true };
+          },
+        })
+        .catch(() => {});
+    }
+    return { aborted: true };
   }
 
   if (changed && owner.visual?.mode === 'companion') {

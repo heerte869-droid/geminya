@@ -510,12 +510,14 @@ export const TOOLS = [
         muted: { type: 'boolean' },
         filePath: {
           type: 'string',
-          description: 'For action="upload": local file path (<= 680 KiB, e.g. JPG/PNG/WebP/MD/PDF) injected into the target <input type="file"> in pure background without OS file pickers.',
+          description:
+            'For action="upload": local file path (up to 250 MiB; automatically chunk-streamed in 512 KiB frames for large files such as PPTX/PDF/MP4/MOV/ZIP/images) injected into the target <input type="file"> in pure background without OS file pickers or CDP.',
         },
         filePaths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'For action="upload": up to 6 local file paths (combined <= 680 KiB) injected together into a multi-file <input type="file">.',
+          description:
+            'For action="upload": up to 6 local file paths (combined <= 250 MiB, auto chunk-streamed when > 512 KiB) injected together into a multi-file <input type="file">.',
         },
         roles: {
           type: 'array',
@@ -698,7 +700,7 @@ export const TOOLS = [
 const SERVER_INSTRUCTIONS = [
   'Geminya (Starlight Cursor) controls the user\'s signed-in Chrome browser tabs and native macOS apps in the background without stealing foreground focus.',
   'When a task involves GUI steps on signed-in web apps (clicking, configuring, filling forms, uploading local files, replying) or macOS desktop apps, proactively complete those steps with chrome_* / native_* tools instead of stopping to write manual click instructions.',
-  'For web file uploads, use chrome_action(action="upload", ref|target, filePath|filePaths) to inject up to 6 local files (<= 680 KiB total) directly into <input type="file"> in the background rather than stopping at an OS file picker.',
+  'For web file uploads, use chrome_action(action="upload", ref|target, filePath|filePaths) to inject up to 6 local files (up to 250 MiB total, including large PPTX/PDF/MP4/MOV/ZIP files via automatic 512 KiB chunk streaming) directly into <input type="file"> in the background rather than stopping at an OS file picker.',
   'Use chrome_observe filters (roles, contains, inViewportOnly, includeText=false), native_observe(compact=true, interactiveOnly=true), and native_action(assertTarget=...) for fast, drift-free, cross-session-safe execution. Read-only native_observe remains available even when paused. Always keep active=false unless the user explicitly asks to focus a tab.',
   'Pause and hand off to the user only for passwords/login, OTP/2FA, CAPTCHAs, payments, OS security prompts, or unapproved irreversible actions.',
 ].join(' ');
