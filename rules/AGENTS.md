@@ -14,7 +14,7 @@ When the Geminya (`agy-starlight-cursor`) plugin is active, follow these default
    - Do not trigger a macOS file picker (`NSOpenPanel`) and ask the user to pick the file unless the page has no accessible `<input type="file">` or the payload exceeds `250 MiB`.
 3. **Choose the right surface and stay non-disruptive**:
    - Prefer the standalone Chrome extension (`chrome_state` -> `chrome_open_tab { active: false }` / `chrome_observe` -> `chrome_action`) over Electron wrappers or an unauthenticated isolated browser whenever the user's real Chrome session is available.
-   - Never steal foreground window focus (`active: false`, never `osascript activate` behind the user's back).
-   - Use `chrome_observe` filters (`roles`, `contains`, `inViewportOnly`, `includeText: false`) and `chrome_action(action: "batch")` with semantic `target` to minimize round-trips and prevent ref drift.
+   - `chrome_open_tab { active: false }` automatically isolates background tasks (including `screenshot: true`) in a dedicated unfocused Chrome window so background browsing and screenshots never switch tabs in the user's main window; never steal foreground window focus (`active: false`, never `osascript activate` behind the user's back).
+   - Use `chrome_observe` filters (`roles`, `contains`, `inViewportOnly`, `includeText: false`), `chrome_action` explicit `tabId` when working across multiple tabs, and `chrome_action(action: "batch")` with semantic `target` to minimize round-trips and prevent ref drift.
 4. **Pause and hand off strictly at real safety boundaries**:
    - Always stop and ask the user for login/passwords, OTP/2FA, CAPTCHAs/bot challenges, payment/checkout, OS permission dialogs, or irreversible destructive/public-publishing actions that the user has not explicitly approved.

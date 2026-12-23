@@ -22,6 +22,7 @@ const CAPABILITIES = [
   'freeCall',
   'reloadExtension',
   'chunkedUpload',
+  'isolatedTaskWindow',
 ];
 const HOTSPOTS = {
   large: { x: 0.0764, y: 0.0695 },
@@ -39,6 +40,28 @@ let launcherReady = false;
 let launcherRetry = null;
 let taskMembers = [];
 let closingTabId = null;
+let taskWindowId = null;
+
+async function saveTaskWindowId() {
+  try {
+    if (Number.isInteger(taskWindowId)) {
+      await chrome.storage.session.set({ taskWindowId });
+    } else {
+      await chrome.storage.session.remove('taskWindowId');
+    }
+  } catch {}
+}
+
+async function getAliveTaskWindow() {
+  if (!Number.isInteger(taskWindowId)) return null;
+  const w = await chrome.windows.get(taskWindowId).catch(() => null);
+  if (!w || w.incognito || w.type !== 'normal') {
+    taskWindowId = null;
+    void saveTaskWindowId();
+    return null;
+  }
+  return w;
+}
 
 function isHttpUrl(value) {
   try {
@@ -355,6 +378,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (target && target.id === tabId) disconnect(true);
 });
 
+chrome.windows?.onRemoved?.addListener?.((winId) => {
+  if (winId === taskWindowId) {
+    taskWindowId = null;
+    void saveTaskWindowId();
+  }
+});
+
 async function saveShare(owner) {
   if (target === owner) {
     await chrome.storage.session
@@ -374,7 +404,11 @@ async function saveShare(owner) {
 
 async function restoreSession() {
   try {
-    const saved = await chrome.storage.session.get(['sharedTab', 'taskMembers']);
+    const saved = await chrome.storage.session.get(['sharedTab', 'taskMembers', 'taskWindowId']);
+    if (Number.isInteger(saved?.taskWindowId)) {
+      const w = await chrome.windows.get(saved.taskWindowId).catch(() => null);
+      taskWindowId = w && !w.incognito && w.type === 'normal' ? w.id : null;
+    }
     if (Array.isArray(saved?.taskMembers)) {
       const alive = [];
       for (const m of saved.taskMembers) {
@@ -522,8 +556,17 @@ async function runInPage(input, tabId, documentId) {
 
 async function captureScreenshot(owner, tabId, { activate = false } = {}) {
   let tab = await chrome.tabs.get(tabId);
+  const inTaskWin = Number.isInteger(taskWindowId) && tab.windowId === taskWindowId;
+  let restoreTabId = null;
   if (!tab.active) {
-    if (activate) {
+    if (inTaskWin) {
+      // Safe silent activation inside Geminya's isolated background window — never touches the user's main window.
+      await chrome.tabs.update(tabId, { active: true });
+      await new Promise((r) => setTimeout(r, 120));
+      tab = await chrome.tabs.get(tabId);
+    } else if (activate) {
+      const prevActive = (await chrome.tabs.query({ windowId: tab.windowId, active: true }))[0]?.id;
+      if (prevActive && prevActive !== tabId) restoreTabId = prevActive;
       await chrome.tabs.update(tabId, { active: true });
       await new Promise((r) => setTimeout(r, 120));
       tab = await chrome.tabs.get(tabId);
@@ -549,7 +592,14 @@ async function captureScreenshot(owner, tabId, { activate = false } = {}) {
     }
     const dataUrl = await chrome.tabs.captureVisibleTab(liveTab.windowId, { format: 'png' });
     const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
-    return { base64, mediaType: 'image/png', url: liveTab.url, title: liveTab.title || '' };
+    return {
+      base64,
+      mediaType: 'image/png',
+      url: liveTab.url,
+      title: liveTab.title || '',
+      isolatedWindow: inTaskWin,
+      restoredPreviousTab: Boolean(restoreTabId),
+    };
   } finally {
     await chrome.scripting
       .executeScript({
@@ -559,6 +609,9 @@ async function captureScreenshot(owner, tabId, { activate = false } = {}) {
         func: () => globalThis.__agyStarlightCursor?.setCaptureHidden(false),
       })
       .catch(() => {});
+    if (restoreTabId) {
+      await chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
+    }
   }
 }
 
@@ -1189,13 +1242,24 @@ function connectLauncher() {
           return;
         } else if (msg.op === 'openExtensionsManager') {
           const wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
-          const win = wins.find((w) => w.focused) || wins[0];
-          if (!win) throw new Error('没有可用的普通 Chrome 窗口');
-          const tab = await chrome.tabs.create({
-            windowId: win.id,
-            url: 'chrome://extensions/',
-            active: msg.args?.active === true,
-          });
+          const win = wins.find((w) => w.focused && !w.incognito) || wins.find((w) => !w.incognito);
+          let tab;
+          if (win) {
+            tab = await chrome.tabs.create({
+              windowId: win.id,
+              url: 'chrome://extensions/',
+              active: msg.args?.active === true,
+            });
+          } else if (typeof chrome.windows?.create === 'function') {
+            const createdWin = await chrome.windows.create({
+              url: 'chrome://extensions/',
+              focused: msg.args?.active === true,
+              type: 'normal',
+            });
+            tab = createdWin.tabs?.[0] || (await chrome.tabs.query({ windowId: createdWin.id }))[0];
+          } else {
+            throw new Error('没有可用的普通 Chrome 窗口');
+          }
           result = { created: true, tabId: String(tab.id), openedInBackground: msg.args?.active !== true };
         } else if (msg.op === 'listAllTabs') {
           const wins = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
@@ -1302,16 +1366,73 @@ function connectLauncher() {
         } else if (msg.op === 'openTask') {
           const url = msg.args?.url;
           if (!isHttpUrl(url)) throw new Error('仅支持打开 HTTP(S) 网页');
-          const wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
-          const win = wins.find((w) => w.focused) || wins[0];
-          if (!win) throw new Error('没有可用的普通 Chrome 窗口');
-          const activeTabs = await chrome.tabs.query({ windowId: win.id, active: true });
-          const prevActiveId = activeTabs[0]?.id;
-          const tab = await chrome.tabs.create({
-            windowId: win.id,
-            url,
-            active: msg.args?.active === true,
-          });
+          const wantForeground = msg.args?.active === true;
+          const canCreateWin = typeof chrome.windows?.create === 'function';
+          let tab = null;
+          let isolatedWindow = false;
+          let sourceTabPreserved = true;
+
+          if (!wantForeground && canCreateWin) {
+            // Isolate background tasks in a dedicated unfocused Chrome window so switching tabs
+            // and taking screenshots NEVER interrupts or steals the user's active tab in their main window.
+            const existingTaskWin = await getAliveTaskWindow();
+            if (existingTaskWin && existingTaskWin.state !== 'minimized') {
+              tab = await chrome.tabs.create({
+                windowId: existingTaskWin.id,
+                url,
+                active: true,
+              });
+              isolatedWindow = true;
+            } else {
+              const createdWin = await chrome.windows.create({
+                url,
+                focused: false,
+                type: 'normal',
+                width: 1280,
+                height: 860,
+              });
+              taskWindowId = createdWin.id;
+              void saveTaskWindowId();
+              tab = createdWin.tabs?.[0] || (await chrome.tabs.query({ windowId: createdWin.id }))[0];
+              isolatedWindow = true;
+            }
+          } else {
+            const wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
+            const userWin =
+              wins.find((w) => w.focused && !w.incognito && w.id !== taskWindowId) ||
+              wins.find((w) => !w.incognito && w.id !== taskWindowId) ||
+              wins.find((w) => !w.incognito);
+            if (userWin) {
+              const activeTabs = await chrome.tabs.query({ windowId: userWin.id, active: true });
+              const prevActiveId = activeTabs[0]?.id;
+              tab = await chrome.tabs.create({
+                windowId: userWin.id,
+                url,
+                active: wantForeground,
+              });
+              const currentActive = (await chrome.tabs.query({ windowId: userWin.id, active: true }))[0]?.id;
+              sourceTabPreserved = wantForeground ? false : currentActive === prevActiveId;
+            } else if (canCreateWin) {
+              const createdWin = await chrome.windows.create({
+                url,
+                focused: wantForeground,
+                type: 'normal',
+                width: 1280,
+                height: 860,
+              });
+              if (!wantForeground) {
+                taskWindowId = createdWin.id;
+                void saveTaskWindowId();
+                isolatedWindow = true;
+              }
+              tab = createdWin.tabs?.[0] || (await chrome.tabs.query({ windowId: createdWin.id }))[0];
+              sourceTabPreserved = !wantForeground;
+            } else {
+              throw new Error('没有可用的普通 Chrome 窗口');
+            }
+          }
+
+          if (!tab?.id) throw new Error('创建后台任务标签页失败');
           const owner = await shareTab(tab, {
             createdByAGY: true,
             allowAnyOrigin: true,
@@ -1324,13 +1445,14 @@ function connectLauncher() {
             waitForPageConnected(2500),
           ]);
           const settled = await chrome.tabs.get(tab.id).catch(() => tab);
-          const currentActive = (await chrome.tabs.query({ windowId: win.id, active: true }))[0]?.id;
           result = {
             tabId: String(tab.id),
+            windowId: settled.windowId ?? tab.windowId,
             url: effectiveTabUrl(settled, url),
             title: (settled.title || '').slice(0, 200),
             created: true,
-            sourceTabPreserved: msg.args?.active === true ? false : currentActive === prevActiveId,
+            isolatedWindow,
+            sourceTabPreserved,
           };
         } else {
           throw new Error('未知任务指令: ' + msg.op);

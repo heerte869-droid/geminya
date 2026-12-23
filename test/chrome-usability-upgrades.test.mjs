@@ -667,3 +667,66 @@ test('Real Chrome headless: 13 MiB .pptx + 40.5 MiB .mp4 chunked streaming uploa
     server.close();
   }
 });
+
+test('Real Chrome headless: collectDeepText extracts nested Shadow DOM comments even when light DOM exceeds 200 chars', async (t) => {
+  const src = await fs.readFile(PAGE_JS, 'utf8');
+  const executableSrc = src.replace(/^export\s+async\s+function\s+operate/m, 'async function operate');
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    });
+  } catch {
+    t.skip('Google Chrome executable unavailable');
+    return;
+  }
+
+  const html = `
+    <!doctype html>
+    <html>
+      <body>
+        <div id="light-header">
+          ${'视频简介与右侧推荐列表文字填充内容 '.repeat(25)}
+        </div>
+        <div id="bili-comments-host"></div>
+        <script>
+          const host = document.getElementById('bili-comments-host');
+          const r1 = host.attachShadow({ mode: 'open' });
+          const thread = document.createElement('div');
+          r1.appendChild(thread);
+          const r2 = thread.attachShadow({ mode: 'open' });
+          r2.innerHTML = '<div class="comment">太感谢UP主了！M5MAX 64gb 双路 prefill 5400 decode 380！</div>';
+        </script>
+      </body>
+    </html>
+  `;
+
+  const server = http.createServer((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+    const obs = await page.evaluate(async (fnSrc) => {
+      const operate = new Function(`${fnSrc}; return operate;`)();
+      return operate({
+        op: 'observe',
+        origin: location.origin,
+        url: location.href,
+        deadline: Date.now() + 10000,
+      });
+    }, executableSrc);
+
+    assert.match(obs.text, /\[Shadow DOM\]/, 'Must include Shadow DOM section when open shadow roots hold text');
+    assert.match(obs.text, /M5MAX 64gb 双路 prefill 5400 decode 380/, 'Must extract nested Shadow DOM comment text even when light DOM > 200 chars');
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});

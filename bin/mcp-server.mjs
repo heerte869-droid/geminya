@@ -384,7 +384,7 @@ export const TOOLS = [
     name: 'chrome_open_tab',
     title: '后台打开 Chrome 任务标签',
     description:
-      'Open an HTTP(S) URL in a dedicated background task tab grouped under "星光指针" in Chrome without stealing the user active tab (set active=true only if user asks to view it immediately).',
+      'Open an HTTP(S) URL in an isolated background Chrome task window (focused=false) so background navigation and screenshots NEVER disturb or switch the user active tab in their main Chrome window (set active=true only if user asks to view it immediately).',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -502,6 +502,10 @@ export const TOOLS = [
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
         amount: { type: 'number' },
         url: { type: 'string' },
+        tabId: {
+          type: 'string',
+          description: 'Optional target Chrome tabId to ensure the action routes to the exact intended tab when multiple background tabs exist.',
+        },
         targetTabId: { type: 'string' },
         focus: {
           type: 'boolean',

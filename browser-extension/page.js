@@ -492,34 +492,61 @@ export async function operate(input) {
         });
       }
 
-      const collectDeepText = (root, maxLen = 4000) => {
+      const collectDeepText = (root, maxLen = 6000) => {
         const direct = (document.body?.innerText ?? '').trim();
-        if (direct.length >= 200) return direct.slice(0, maxLen);
-        const chunks = [];
-        let len = 0;
-        const walkText = (node, depth = 0) => {
-          if (!node || depth > 8 || len >= maxLen) return;
+        // Also collect text inside open Shadow DOM trees (e.g. Bilibili <bili-comments>,
+        // Reddit <shreddit-comment>, Colab cells) even when light-DOM body text exceeds 200 chars.
+        const shadowChunks = [];
+        let shadowLen = 0;
+        const shadowBudget = direct.length >= 200 ? 3400 : maxLen;
+        const walkShadowText = (node, depth = 0) => {
+          if (!node || depth > 10 || shadowLen >= shadowBudget) return;
           if (node.nodeType === 3) {
             const t = words(node.nodeValue);
             if (t) {
-              chunks.push(t);
-              len += t.length + 1;
+              shadowChunks.push(t);
+              shadowLen += t.length + 1;
             }
             return;
           }
           if (node.nodeType !== 1 && node.nodeType !== 11) return;
           const tag = (node.tagName || '').toLowerCase();
-          if (['script', 'style', 'noscript', 'svg'].includes(tag)) return;
+          if (['script', 'style', 'noscript', 'svg', 'template'].includes(tag)) return;
           if (node.nodeType === 1 && (node.hidden || node.getAttribute?.('aria-hidden') === 'true')) return;
-          if (node.shadowRoot) walkText(node.shadowRoot, depth + 1);
+          if (node.shadowRoot) walkShadowText(node.shadowRoot, depth + 1);
           for (const child of node.childNodes || []) {
-            if (len >= maxLen) break;
-            walkText(child, depth + 1);
+            if (shadowLen >= shadowBudget) break;
+            walkShadowText(child, depth + 1);
           }
         };
-        walkText(root, 0);
-        const joined = chunks.join('\n').slice(0, maxLen);
-        return joined.length > direct.length ? joined : direct;
+
+        // Discover top-level open shadow hosts and prioritize those near/in the visible viewport
+        const shadowHosts = [];
+        const allEls = root?.querySelectorAll ? root.querySelectorAll('*') : [];
+        let scanned = 0;
+        for (const el of allEls) {
+          if (++scanned > 6000) break;
+          if (!el.shadowRoot) continue;
+          const r = el.getBoundingClientRect?.();
+          const inView = r && r.bottom > -200 && r.top < innerHeight + 600 && r.width > 0 && r.height > 0;
+          shadowHosts.push({ el, inView: Boolean(inView) });
+        }
+        shadowHosts.sort((a, b) => Number(b.inView) - Number(a.inView));
+        for (const { el } of shadowHosts) {
+          if (shadowLen >= shadowBudget) break;
+          walkShadowText(el.shadowRoot, 1);
+        }
+
+        const shadowText = shadowChunks.join('\n').slice(0, shadowBudget);
+        if (direct.length >= 200) {
+          if (shadowText.length >= 20) {
+            const lightBudget = Math.max(1200, maxLen - shadowText.length - 20);
+            return `${direct.slice(0, lightBudget)}\n\n[Shadow DOM]\n${shadowText}`.slice(0, maxLen);
+          }
+          return direct.slice(0, 4000);
+        }
+        if (shadowText.length > direct.length) return shadowText;
+        return direct.slice(0, maxLen);
       };
 
       const snapshotId = crypto.randomUUID();
@@ -542,7 +569,7 @@ export async function operate(input) {
         tree,
         truncated,
         videos,
-        text: collectDeepText(document.body, 4000),
+        text: collectDeepText(document.body, 6000),
       };
     }
 

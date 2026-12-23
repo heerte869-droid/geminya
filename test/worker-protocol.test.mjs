@@ -62,14 +62,18 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
 
   const spawnedPorts = [];
   const tabs = new Map();
+  const windows = new Map();
   let nextTabId = 100;
+  let nextWindowId = 1;
   let nextGroupId = 50;
   const sessionStore = {};
   const localStore = {};
   const updateListeners = new Set();
   const removeListeners = new Set();
+  const windowRemoveListeners = new Set();
 
-  // Seed one pre-existing open user tab
+  // Seed one pre-existing open user window + user tab (e.g. Twitter/Colab)
+  windows.set(1, { id: 1, focused: true, incognito: false, type: 'normal', state: 'normal', left: 0, top: 0, width: 1280, height: 800 });
   tabs.set(100, {
     id: 100,
     windowId: 1,
@@ -81,6 +85,38 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
     groupId: -1,
     mutedInfo: { muted: false },
   });
+
+  const makeTab = ({ url, active = false, windowId = 1 }) => {
+    const id = ++nextTabId;
+    const tab = {
+      id,
+      windowId,
+      active,
+      incognito: false,
+      status: 'loading',
+      url: 'about:blank',
+      pendingUrl: url,
+      title: '',
+      groupId: -1,
+      mutedInfo: { muted: false },
+    };
+    if (active) {
+      for (const existing of tabs.values()) {
+        if (existing.windowId === windowId) existing.active = false;
+      }
+    }
+    tabs.set(id, tab);
+    setTimeout(() => {
+      const cur = tabs.get(id);
+      if (!cur) return;
+      cur.url = url.includes('/redir') ? 'https://example.org/final' : url;
+      cur.pendingUrl = undefined;
+      cur.status = 'complete';
+      cur.title = 'Settled Page';
+      for (const fn of updateListeners) fn(id, { status: 'complete', url: cur.url }, { ...cur });
+    }, 80);
+    return { ...tab };
+  };
 
   const fakeChrome = {
     runtime: {
@@ -125,16 +161,30 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
       },
     },
     windows: {
-      get: async (id) => ({ id, focused: true, incognito: false, left: 0, top: 0, width: 1280, height: 800 }),
-      getAll: async () => [
-        {
-          id: 1,
-          focused: true,
-          incognito: false,
-          tabs: [...tabs.values()],
-        },
-      ],
+      get: async (id) => {
+        const w = windows.get(id);
+        if (!w) throw new Error('No window with id ' + id);
+        return { ...w };
+      },
+      getAll: async () =>
+        [...windows.values()].map((w) => ({
+          ...w,
+          tabs: [...tabs.values()].filter((t) => t.windowId === w.id),
+        })),
+      create: async ({ url, focused = true, type = 'normal', width = 1280, height = 860 } = {}) => {
+        const id = ++nextWindowId;
+        if (focused) {
+          for (const w of windows.values()) w.focused = false;
+        }
+        const win = { id, focused, incognito: false, type, state: 'normal', left: 20, top: 20, width, height };
+        windows.set(id, win);
+        const tab = makeTab({ url: url || 'about:blank', active: true, windowId: id });
+        return { ...win, tabs: [tab] };
+      },
       update: async () => ({}),
+      onRemoved: {
+        addListener: (fn) => windowRemoveListeners.add(fn),
+      },
     },
     tabGroups: {
       update: async () => ({}),
@@ -145,43 +195,18 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
         if (!t) throw new Error('No tab with id ' + id);
         return { ...t };
       },
-      query: async ({ active } = {}) =>
-        [...tabs.values()].filter((t) => (active ? t.active : true)).map((t) => ({ ...t })),
-      create: async ({ url, active = false, windowId = 1 }) => {
-        const id = ++nextTabId;
-        // Simulate real Chrome redirect: initially about:blank + pendingUrl, then commits redirected URL
-        const tab = {
-          id,
-          windowId,
-          active,
-          incognito: false,
-          status: 'loading',
-          url: 'about:blank',
-          pendingUrl: url,
-          title: '',
-          groupId: -1,
-          mutedInfo: { muted: false },
-        };
-        if (active) {
-          for (const existing of tabs.values()) existing.active = false;
-        }
-        tabs.set(id, tab);
-        setTimeout(() => {
-          const cur = tabs.get(id);
-          if (!cur) return;
-          cur.url = url.includes('/redir') ? 'https://example.org/final' : url;
-          cur.pendingUrl = undefined;
-          cur.status = 'complete';
-          cur.title = 'Settled Page';
-          for (const fn of updateListeners) fn(id, { status: 'complete', url: cur.url }, { ...cur });
-        }, 80);
-        return { ...tab };
-      },
+      query: async ({ active, windowId } = {}) =>
+        [...tabs.values()]
+          .filter((t) => (active ? t.active : true) && (windowId != null ? t.windowId === windowId : true))
+          .map((t) => ({ ...t })),
+      create: async ({ url, active = false, windowId = 1 }) => makeTab({ url, active, windowId }),
       update: async (id, patch) => {
         const t = tabs.get(id);
         if (!t) throw new Error('No tab');
         if (patch.active) {
-          for (const existing of tabs.values()) existing.active = false;
+          for (const existing of tabs.values()) {
+            if (existing.windowId === t.windowId) existing.active = false;
+          }
           t.active = true;
         }
         if (patch.url) {
@@ -190,9 +215,19 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
         }
         return { ...t };
       },
+      captureVisibleTab: async (windowId) => {
+        const act = [...tabs.values()].find((t) => t.windowId === windowId && t.active);
+        if (!act) throw new Error('No active tab in window ' + windowId);
+        return 'data:image/png;base64,iVBORw0KGgo=';
+      },
       remove: async (id) => {
+        const t = tabs.get(id);
         tabs.delete(id);
         for (const fn of removeListeners) fn(id);
+        if (t && ![...tabs.values()].some((x) => x.windowId === t.windowId)) {
+          windows.delete(t.windowId);
+          for (const fn of windowRemoveListeners) fn(t.windowId);
+        }
       },
       group: async ({ tabIds }) => {
         const gid = nextGroupId++;
@@ -244,13 +279,40 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
     assert.equal(all.tabs.length, 1);
     assert.equal(all.tabs[0].tabId, '100');
 
-    // 3. openUrl handles about:blank + pendingUrl + cross-origin redirect cleanly!
+    // 3. openUrl creates an isolated unfocused background window, NEVER disturbing user's main window/tab!
     const opened = await bridge.openUrl('https://start.example.com/redir');
     assert.equal(opened.created, true);
     assert.equal(opened.url, 'https://example.org/final');
     assert.equal(opened.tabId, '101');
+    assert.equal(opened.isolatedWindow, true);
+    assert.notEqual(tabs.get(101).windowId, 1, 'Background task tab must live in an isolated window');
+    assert.equal(tabs.get(100).active, true, 'User main window active tab must remain untouched');
+    assert.equal(windows.get(1).focused, true, 'User main window focus must remain untouched');
+
+    // 3b. Second openUrl reuses the same isolated background window (no window spam),
+    // and taking a screenshot of tab 101 inside that isolated window succeeds WITHOUT activate=true
+    // and NEVER touches user window 1!
+    const opened2 = await bridge.openUrl('https://second.example.com/page');
+    assert.equal(opened2.isolatedWindow, true);
+    assert.equal(tabs.get(Number(opened2.tabId)).windowId, tabs.get(101).windowId, 'Must reuse single isolated background window');
+    await bridge.attachTab({ tabId: '101' });
+    const bgShot = await bridge.request('screenshot', { activate: false });
+    assert.equal(bgShot.isolatedWindow, true);
+    assert.equal(tabs.get(100).active, true, 'User main window active tab must STILL be untouched after isolated screenshot');
+    await bridge.closeTaskTab({ targetTabId: opened2.tabId });
+
+    // 3c. Same-window screenshot on a background tab inside user window 1 restores user's active tab 100!
+    const userBgTab = makeTab({ url: 'https://same-window.example.com/', active: false, windowId: 1 });
+    await new Promise((r) => setTimeout(r, 120));
+    await bridge.attachTab({ tabId: String(userBgTab.id) });
+    const sameWinShot = await bridge.request('screenshot', { activate: true });
+    assert.equal(sameWinShot.isolatedWindow, false);
+    assert.equal(sameWinShot.restoredPreviousTab, true);
+    assert.equal(tabs.get(100).active, true, 'User active tab 100 must be restored immediately after same-window screenshot');
+    await bridge.closeTaskTab({ targetTabId: String(userBgTab.id) });
 
     // 4. attachTab on SAME tabId uses fast-path reuse (no page-port teardown!)
+    await bridge.attachTab({ tabId: '101' });
     const serialBefore = bridge.serial;
     const reused = await bridge.attachTab({ tabId: '101' });
     assert.equal(reused.reused, true);
