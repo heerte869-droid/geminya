@@ -23,6 +23,7 @@ const CAPABILITIES = [
   'reloadExtension',
   'chunkedUpload',
   'isolatedTaskWindow',
+  'crossOriginIframes',
 ];
 const HOTSPOTS = {
   large: { x: 0.0764, y: 0.0695 },
@@ -41,6 +42,48 @@ let launcherRetry = null;
 let taskMembers = [];
 let closingTabId = null;
 let taskWindowId = null;
+const frameSnapshotsByTab = new Map();
+
+function isBlockedSubframeUrl(rawHref) {
+  try {
+    const s = String(rawHref || '').toLowerCase();
+    if (!s || s === 'about:blank' || s === 'about:srcdoc') return false;
+    const u = new URL(s);
+    if (!['http:', 'https:'].includes(u.protocol)) return true;
+    const h = u.hostname;
+    const p = u.pathname;
+    if (
+      /(^|\.)(stripe\.com|stripe\.network|paypal\.com|paypalobjects\.com|braintreegateway\.com|adyen\.com|squarecdn\.com|alipay\.com|pay\.weixin\.qq\.com)$/.test(h) ||
+      /(^|\.)(recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com)$/.test(h) ||
+      h === 'challenges.cloudflare.com' ||
+      (h.endsWith('google.com') && p.startsWith('/recaptcha')) ||
+      /(^|\.)(accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com)$/.test(h)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function parseFrameRef(ref) {
+  if (typeof ref === 'string') {
+    const m = /^f(\d+)-(\d+)$/.exec(ref.trim());
+    if (m) {
+      return { frameId: Number(m[1]), localRef: m[2] };
+    }
+  }
+  return { frameId: 0, localRef: ref };
+}
+
+function shortFrameHost(frameUrl) {
+  try {
+    const u = new URL(frameUrl);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.hostname;
+  } catch {}
+  return 'iframe';
+}
 
 async function saveTaskWindowId() {
   try {
@@ -534,8 +577,15 @@ async function closeTrackedTab(id, { deferDisconnect = false } = {}) {
   return { closed: true, tabId: String(numId) };
 }
 
-async function runInPage(input, tabId, documentId) {
-  const execTarget = documentId ? { tabId, documentIds: [documentId] } : { tabId };
+async function runInPage(input, tabId, documentId, frameId = 0) {
+  let execTarget;
+  if (Number.isInteger(frameId) && frameId > 0) {
+    execTarget = { tabId, frameIds: [frameId] };
+  } else if (documentId) {
+    execTarget = { tabId, documentIds: [documentId] };
+  } else {
+    execTarget = { tabId };
+  }
   const [row] = await chrome.scripting.executeScript({
     injectImmediately: true,
     target: execTarget,
@@ -552,6 +602,114 @@ async function runInPage(input, tabId, documentId) {
     throw err;
   }
   return row;
+}
+
+async function observeAllFrames(input, tabId) {
+  let rows;
+  try {
+    rows = await chrome.scripting.executeScript({
+      injectImmediately: true,
+      target: { tabId, allFrames: true },
+      world: 'ISOLATED',
+      func: operate,
+      args: [{ ...input, op: 'observe', allowSubframe: true }],
+    });
+  } catch {
+    // Fallback to top-level only if allFrames injection fails on a restricted tab
+    return runInPage({ ...input, op: 'observe' }, tabId);
+  }
+  if (!Array.isArray(rows) || !rows.length) {
+    throw new Error('页面未返回结果，请重新观察');
+  }
+  const mainRow = rows.find((r) => (r.frameId == null || r.frameId === 0) && r.result && !r.result.isSubframe) || rows[0];
+  if (!mainRow?.result || mainRow.error) {
+    throw new Error(mainRow?.error?.message || '页面未返回结果，请重新观察');
+  }
+  if (mainRow.result.failure) {
+    const err = new Error(mainRow.result.failure);
+    err.notDispatched = mainRow.result.notDispatched === true;
+    throw err;
+  }
+
+  const mainSnap = mainRow.result;
+  const frameMap = new Map();
+  const mergedTree = Array.isArray(mainSnap.tree) ? [...mainSnap.tree] : [];
+  let mergedText = typeof mainSnap.text === 'string' ? mainSnap.text : '';
+  const MAX_TOTAL_TREE = 280;
+  const MAX_TOTAL_TEXT = 7500;
+
+  for (const row of rows) {
+    if (row === mainRow) continue;
+    const fId = Number(row.frameId);
+    const res = row.result;
+    if (!Number.isInteger(fId) || fId <= 0 || !res || res.skippedSubframe || res.failure || !res.isSubframe) {
+      continue;
+    }
+    if (isBlockedSubframeUrl(res.frameUrl)) continue;
+    const host = shortFrameHost(res.frameUrl);
+    frameMap.set(fId, {
+      frameId: fId,
+      frameUrl: res.frameUrl || '',
+      frameOrigin: res.frameOrigin || '',
+      frameHost: host,
+      snapshotId: res.snapshotId,
+    });
+    for (const node of res.tree || []) {
+      if (mergedTree.length >= MAX_TOTAL_TREE) {
+        mainSnap.truncated = true;
+        break;
+      }
+      mergedTree.push({
+        ...node,
+        ref: `f${fId}-${node.ref}`,
+        frameId: fId,
+        frameHost: host,
+      });
+    }
+    const subText = typeof res.text === 'string' ? res.text.trim() : '';
+    if (subText && mergedText.length < MAX_TOTAL_TEXT - 80) {
+      const remaining = MAX_TOTAL_TEXT - mergedText.length - 40;
+      mergedText += `\n\n[iframe:${host} frameId=${fId}]\n${subText.slice(0, remaining)}`;
+    }
+  }
+
+  frameSnapshotsByTab.set(tabId, {
+    snapshotId: mainSnap.snapshotId,
+    frames: frameMap,
+    observedAt: Date.now(),
+  });
+  mainSnap.tree = mergedTree;
+  mainSnap.text = mergedText;
+  if (frameMap.size > 0) {
+    mainSnap.subframeCount = frameMap.size;
+  }
+  return { documentId: mainRow.documentId, result: mainSnap };
+}
+
+async function runActionInTarget(input, tabId) {
+  const { frameId, localRef } = parseFrameRef(input.ref);
+  if (frameId > 0) {
+    const cached = frameSnapshotsByTab.get(tabId);
+    const frameMeta = cached?.frames?.get(frameId);
+    if (!frameMeta || !frameMeta.snapshotId) {
+      throw new Error(`子框架 frameId=${frameId} 观察已过期，请重新观察`);
+    }
+    if (isBlockedSubframeUrl(frameMeta.frameUrl)) {
+      throw new Error('出于安全限制，不允许操作支付、验证码或认证子框架，请手动处理');
+    }
+    const subInput = {
+      ...input,
+      ref: localRef,
+      isSubframe: true,
+      allowSubframe: true,
+      frameOrigin: frameMeta.frameOrigin,
+      frameUrl: frameMeta.frameUrl,
+      snapshotId: frameMeta.snapshotId,
+      showCursor: false,
+    };
+    return runInPage(subInput, tabId, null, frameId);
+  }
+  return runInPage(input, tabId);
 }
 
 async function captureScreenshot(owner, tabId, { activate = false } = {}) {
@@ -681,13 +839,14 @@ async function execute(m, port) {
       }
     }
     const tabId = Number(meta.tabId);
-    const { uploadId, files } = m.args || {};
+    const { uploadId, files, frameId: rawFrameId } = m.args || {};
+    const stageTarget = Number.isInteger(rawFrameId) && rawFrameId > 0 ? { tabId, frameIds: [rawFrameId] } : { tabId };
     if (typeof uploadId !== 'string' || !uploadId || !Array.isArray(files) || !files.length) {
       throw new Error('无效的分片上传初始化参数');
     }
     const [row] = await chrome.scripting.executeScript({
       injectImmediately: true,
-      target: { tabId },
+      target: stageTarget,
       world: 'ISOLATED',
       args: [uploadId, files],
       func: (id, fileSpecs) => {
@@ -730,7 +889,8 @@ async function execute(m, port) {
       }
     }
     const tabId = Number(meta.tabId);
-    const { uploadId, fileIndex, chunkIndex, chunkBase64 } = m.args || {};
+    const { uploadId, fileIndex, chunkIndex, chunkBase64, frameId: rawFrameId } = m.args || {};
+    const stageTarget = Number.isInteger(rawFrameId) && rawFrameId > 0 ? { tabId, frameIds: [rawFrameId] } : { tabId };
     if (
       typeof uploadId !== 'string' ||
       !Number.isInteger(fileIndex) ||
@@ -741,7 +901,7 @@ async function execute(m, port) {
     }
     const [row] = await chrome.scripting.executeScript({
       injectImmediately: true,
-      target: { tabId },
+      target: stageTarget,
       world: 'ISOLATED',
       args: [uploadId, fileIndex, chunkIndex, chunkBase64],
       func: (id, fIdx, cIdx, b64) => {
@@ -767,12 +927,13 @@ async function execute(m, port) {
   }
   if (m.op === 'uploadStageAbort') {
     const tabId = Number(meta.tabId);
-    const { uploadId } = m.args || {};
+    const { uploadId, frameId: rawFrameId } = m.args || {};
+    const stageTarget = Number.isInteger(rawFrameId) && rawFrameId > 0 ? { tabId, frameIds: [rawFrameId] } : { tabId };
     if (typeof uploadId === 'string' && uploadId) {
       await chrome.scripting
         .executeScript({
           injectImmediately: true,
-          target: { tabId },
+          target: stageTarget,
           world: 'ISOLATED',
           args: [uploadId],
           func: (id) => {
@@ -980,7 +1141,7 @@ async function execute(m, port) {
           continue;
         }
         if (!snapId || (step.target && !currentTree)) {
-          const obs = await runInPage({ ...input, op: 'observe' }, tabId);
+          const obs = await observeAllFrames(input, tabId);
           snapId = obs.result.snapshotId;
           currentTree = obs.result.tree || [];
         }
@@ -998,7 +1159,7 @@ async function execute(m, port) {
           snapshotId: snapId,
           callId: `${m.id}:${i}`,
         };
-        const stepRow = await runInPage(stepInput, tabId);
+        const stepRow = await runActionInTarget(stepInput, tabId);
         if (
           (step.action === 'fill' || step.action === 'type') &&
           (stepRow.result?.needsMainWorldSync === 'codemirror5' || stepRow.result?.needsMainWorldSync === 'draftjs')
@@ -1023,12 +1184,12 @@ async function execute(m, port) {
         }
         if (i < steps.length - 1) {
           await new Promise((r) => setTimeout(r, 35));
-          const nextObs = await runInPage({ ...input, op: 'observe' }, tabId);
+          const nextObs = await observeAllFrames(input, tabId);
           snapId = nextObs.result.snapshotId;
           currentTree = nextObs.result.tree || [];
         }
       }
-      const finalObs = await runInPage({ ...input, op: 'observe' }, tabId).catch(() => null);
+      const finalObs = await observeAllFrames(input, tabId).catch(() => null);
       return {
         batch: results,
         ...(finalObs?.result ? { snapshot: finalObs.result } : { requiresObservation: true }),
@@ -1045,7 +1206,7 @@ async function execute(m, port) {
       return { navigated: true, url: settled?.url || m.args.destination, requiresObservation: true };
     }
 
-    const row = await runInPage(input, tabId);
+    const row = m.op === 'observe' ? await observeAllFrames(input, tabId) : await runActionInTarget(input, tabId);
     valid();
     if (
       (m.op === 'fill' || m.op === 'type') &&
@@ -1088,7 +1249,7 @@ async function execute(m, port) {
       await new Promise((r) => setTimeout(r, m.op === 'upload' ? 280 : 35));
       const liveTab = await chrome.tabs.get(tabId).catch(() => null);
       if (liveTab && liveTab.status !== 'loading' && liveTab.url === meta.url) {
-        const fresh = await runInPage({ ...input, op: 'observe' }, tabId).catch(() => null);
+        const fresh = await observeAllFrames(input, tabId).catch(() => null);
         if (fresh?.result) return { result: row.result, snapshot: fresh.result };
       }
     }

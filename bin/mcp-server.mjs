@@ -400,7 +400,7 @@ export const TOOLS = [
     name: 'chrome_observe',
     title: '观察 Chrome 网页控件',
     description:
-      'Observe the interactive DOM/Accessibility tree (opaque refs, roles, labels, values, checked/selected states, headings, text excerpt) and optional viewport screenshot of Chrome. Automatically attaches to the active Chrome tab (or the specified `tabId`) without requiring manual popup sharing.',
+      'Observe the interactive DOM/Accessibility tree across the top-level document AND visible non-sensitive cross-origin iframes (e.g., Intercom/Zendesk/Crisp live-support chat widgets, prefixed `f<frameId>-<ref>`, while automatically skipping payment/CAPTCHA/SSO frames), plus optional viewport screenshot. Automatically attaches to the active Chrome tab (or the specified `tabId`) without requiring manual popup sharing.',
     inputSchema: {
       type: 'object',
       properties: {

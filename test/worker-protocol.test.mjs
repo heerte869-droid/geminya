@@ -118,6 +118,7 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
     return { ...tab };
   };
 
+  const execCalls = [];
   const fakeChrome = {
     runtime: {
       getManifest: () => ({ version: '1.1.0' }),
@@ -252,7 +253,69 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
       },
     },
     scripting: {
-      executeScript: async () => [{ documentId: 'doc-1', result: { cached: ['large', 'mini'] } }],
+      executeScript: async (opts) => {
+        execCalls.push(opts);
+        const arg0 = opts?.args?.[0];
+        if (opts?.target?.allFrames && arg0?.op === 'observe') {
+          return [
+            {
+              frameId: 0,
+              documentId: 'doc-0',
+              result: {
+                snapshotId: 'snap-top',
+                url: arg0.url,
+                title: 'Proxy Dashboard',
+                viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+                tree: [{ ref: '1', role: 'button', title: 'Orders', rect: { x: 10, y: 10, w: 80, h: 30 } }],
+                text: 'Dashboard orders',
+              },
+            },
+            {
+              frameId: 7,
+              documentId: 'doc-7',
+              result: {
+                isSubframe: true,
+                frameUrl: 'https://widget.intercom.io/chat',
+                frameOrigin: 'https://widget.intercom.io',
+                snapshotId: 'snap-f7',
+                tree: [
+                  { ref: '1', role: 'textbox', title: 'Write a reply', rect: { x: 10, y: 120, w: 240, h: 48 } },
+                  { ref: '2', role: 'button', title: 'Send', rect: { x: 260, y: 128, w: 50, h: 32 } },
+                ],
+                text: '24/7 Support Agent: How can I help?',
+              },
+            },
+            {
+              frameId: 9,
+              documentId: 'doc-9',
+              result: {
+                isSubframe: true,
+                frameUrl: 'https://js.stripe.com/v3/elements-inner-card.html',
+                frameOrigin: 'https://js.stripe.com',
+                snapshotId: 'snap-f9',
+                tree: [{ ref: '1', role: 'textbox', title: 'Card number', rect: { x: 0, y: 0, w: 200, h: 30 } }],
+                text: 'Stripe Card Input',
+              },
+            },
+            {
+              frameId: 10,
+              documentId: 'doc-10',
+              result: {
+                isSubframe: true,
+                frameUrl: 'https://challenges.cloudflare.com/turnstile/v0',
+                frameOrigin: 'https://challenges.cloudflare.com',
+                snapshotId: 'snap-f10',
+                tree: [{ ref: '1', role: 'checkbox', title: 'Verify you are human', rect: { x: 0, y: 0, w: 20, h: 20 } }],
+                text: 'Turnstile challenge',
+              },
+            },
+          ];
+        }
+        if (opts?.target?.frameIds?.[0] === 7 && arg0?.op === 'fill') {
+          return [{ frameId: 7, documentId: 'doc-7', result: { fieldVerified: true, changed: true, routedFrame: 7, localRef: arg0.ref } }];
+        }
+        return [{ frameId: 0, documentId: 'doc-1', result: { cached: ['large', 'mini'] } }];
+      },
     },
   };
 
@@ -310,6 +373,31 @@ test('Real browser-extension/worker.js + browser-host.mjs + ExtensionBridge v2 f
     assert.equal(sameWinShot.restoredPreviousTab, true);
     assert.equal(tabs.get(100).active, true, 'User active tab 100 must be restored immediately after same-window screenshot');
     await bridge.closeTaskTab({ targetTabId: String(userBgTab.id) });
+
+    // 3d. Cross-origin iframe observe aggregates safe support widget (f7-*) while filtering Stripe/Turnstile!
+    await bridge.attachTab({ tabId: '101' });
+    const crossObs = await bridge.request('observe', { tabId: '101', url: 'https://example.org/final' });
+    assert.equal(crossObs.subframeCount, 1, 'Only the safe chat iframe should be aggregated');
+    assert.ok(crossObs.tree.some((n) => n.ref === 'f7-1' && n.frameId === 7 && n.frameHost === 'widget.intercom.io'));
+    assert.ok(crossObs.tree.some((n) => n.ref === 'f7-2' && n.title === 'Send'));
+    assert.ok(!crossObs.tree.some((n) => n.frameId === 9 || n.frameId === 10), 'Stripe & Turnstile iframes must be blocked');
+    assert.match(crossObs.text, /\[iframe:widget\.intercom\.io frameId=7\]/);
+    assert.match(crossObs.text, /24\/7 Support Agent/);
+
+    // Routing fill to f7-1 targets frameIds: [7] with localRef "1" and isSubframe: true
+    const subFill = await bridge.request('fill', {
+      tabId: '101',
+      url: 'https://example.org/final',
+      snapshotId: crossObs.snapshotId,
+      ref: 'f7-1',
+      text: 'Hello support!',
+    });
+    assert.equal(subFill.routedFrame, 7);
+    assert.equal(subFill.localRef, '1');
+    const lastSubExec = execCalls.findLast((c) => c.target?.frameIds?.[0] === 7);
+    assert.ok(lastSubExec, 'worker.js must inject directly into frameIds: [7]');
+    assert.equal(lastSubExec.args[0].isSubframe, true);
+    assert.equal(lastSubExec.args[0].showCursor, false);
 
     // 4. attachTab on SAME tabId uses fast-path reuse (no page-port teardown!)
     await bridge.attachTab({ tabId: '101' });

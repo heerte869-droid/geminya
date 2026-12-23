@@ -730,3 +730,160 @@ test('Real Chrome headless: collectDeepText extracts nested Shadow DOM comments 
     server.close();
   }
 });
+
+test('Real Chrome headless: cross-origin live-support chat iframe observe, fill, and send work purely in background', async (t) => {
+  const src = await fs.readFile(PAGE_JS, 'utf8');
+  const executableSrc = src.replace(/^export\s+async\s+function\s+operate/m, 'async function operate');
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    });
+  } catch {
+    t.skip('Google Chrome executable unavailable');
+    return;
+  }
+
+  // Two separate HTTP servers on distinct ports => real browser cross-origin iframe boundary
+  const chatServer = http.createServer((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`
+      <!doctype html>
+      <html>
+        <body style="margin:0;padding:12px;font-family:sans-serif;">
+          <div id="greeting">Hi! 24/7 Live Support is online. How can we help?</div>
+          <textarea id="chat-input" aria-label="Message support" style="width:260px;height:60px;"></textarea>
+          <button id="chat-send" type="button">Send Message</button>
+          <div id="sent-log"></div>
+          <script>
+            window.__sent = [];
+            document.getElementById('chat-send').addEventListener('click', () => {
+              const v = document.getElementById('chat-input').value;
+              window.__sent.push(v);
+              document.getElementById('sent-log').textContent = 'SENT:' + v;
+            });
+          </script>
+        </body>
+      </html>
+    `);
+  });
+  await new Promise((resolve) => chatServer.listen(0, '127.0.0.1', resolve));
+  const chatPort = chatServer.address().port;
+
+  const mainServer = http.createServer((_, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`
+      <!doctype html>
+      <html>
+        <body>
+          <h1>Proxy Dashboard</h1>
+          <iframe id="support-frame" src="http://127.0.0.1:${chatPort}/widget" width="360" height="240"></iframe>
+        </body>
+      </html>
+    `);
+  });
+  await new Promise((resolve) => mainServer.listen(0, '127.0.0.1', resolve));
+  const mainPort = mainServer.address().port;
+
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    await page.goto(`http://127.0.0.1:${mainPort}/`, { waitUntil: 'networkidle' });
+
+    const subFrame = page.frames().find((f) => f.url().includes(`:${chatPort}/widget`));
+    assert.ok(subFrame, 'Cross-origin support chat iframe must be mounted');
+
+    // Verify top-level cannot access cross-origin iframe directly (proving true SOP boundary)
+    const sopBlocked = await page.evaluate(() => {
+      try {
+        void document.getElementById('support-frame').contentDocument.body;
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    assert.equal(sopBlocked, true, 'Main document must be blocked by SOP from touching cross-origin iframe');
+
+    // Run page.js observe inside the cross-origin iframe with allowSubframe: true
+    const subObs = await subFrame.evaluate(async ({ fnSrc, topUrl, topOrigin }) => {
+      const operate = new Function(`${fnSrc}; return operate;`)();
+      return operate({
+        op: 'observe',
+        allowSubframe: true,
+        url: topUrl,
+        origin: topOrigin,
+        deadline: Date.now() + 10000,
+      });
+    }, { fnSrc: executableSrc, topUrl: `http://127.0.0.1:${mainPort}/`, topOrigin: `http://127.0.0.1:${mainPort}` });
+
+    assert.equal(subObs.isSubframe, true);
+    assert.equal(subObs.frameOrigin, `http://127.0.0.1:${chatPort}`);
+    assert.match(subObs.text, /24\/7 Live Support is online/);
+    const inputNode = subObs.tree.find((n) => n.title === 'Message support');
+    const sendNode = subObs.tree.find((n) => n.title === 'Send Message');
+    assert.ok(inputNode && sendNode, 'Cross-origin iframe controls must be observed');
+
+    // Fill message & click Send inside the cross-origin iframe purely in DOM (zero mouse)
+    const msg = 'Hi, please replace proxy #2789551 with a native US residential IP.';
+    const fillRes = await subFrame.evaluate(
+      async ({ fnSrc, subObs, ref, text }) => {
+        const operate = new Function(`${fnSrc}; return operate;`)();
+        return operate({
+          op: 'fill',
+          ref,
+          text,
+          isSubframe: true,
+          allowSubframe: true,
+          frameOrigin: subObs.frameOrigin,
+          frameUrl: subObs.frameUrl,
+          snapshotId: subObs.snapshotId,
+          url: subObs.frameUrl,
+          origin: subObs.frameOrigin,
+          deadline: Date.now() + 10000,
+          showCursor: false,
+          shareKey: 'test',
+          callId: 'sub-fill',
+        });
+      },
+      { fnSrc: executableSrc, subObs, ref: inputNode.ref, text: msg },
+    );
+    assert.equal(fillRes.fieldVerified, true);
+
+    const subObs2 = await subFrame.evaluate(async ({ fnSrc, topUrl, topOrigin }) => {
+      const operate = new Function(`${fnSrc}; return operate;`)();
+      return operate({ op: 'observe', allowSubframe: true, url: topUrl, origin: topOrigin, deadline: Date.now() + 10000 });
+    }, { fnSrc: executableSrc, topUrl: `http://127.0.0.1:${mainPort}/`, topOrigin: `http://127.0.0.1:${mainPort}` });
+    const sendNode2 = subObs2.tree.find((n) => n.title === 'Send Message');
+
+    const clickRes = await subFrame.evaluate(
+      async ({ fnSrc, subObs2, ref }) => {
+        const operate = new Function(`${fnSrc}; return operate;`)();
+        return operate({
+          op: 'click',
+          ref,
+          isSubframe: true,
+          allowSubframe: true,
+          frameOrigin: subObs2.frameOrigin,
+          frameUrl: subObs2.frameUrl,
+          snapshotId: subObs2.snapshotId,
+          url: subObs2.frameUrl,
+          origin: subObs2.frameOrigin,
+          deadline: Date.now() + 10000,
+          showCursor: false,
+          shareKey: 'test',
+          callId: 'sub-click',
+        });
+      },
+      { fnSrc: executableSrc, subObs2, ref: sendNode2.ref },
+    );
+    assert.equal(clickRes.dispatched, true);
+
+    const sent = await subFrame.evaluate(() => window.__sent);
+    assert.deepEqual(sent, [msg], 'Message must be sent inside cross-origin live-support iframe');
+  } finally {
+    await browser.close();
+    mainServer.close();
+    chatServer.close();
+  }
+});

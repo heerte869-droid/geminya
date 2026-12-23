@@ -13,7 +13,44 @@ export async function operate(input) {
       }
     };
 
-    if (
+    const isSubframe = window !== window.top;
+    const isBlockedSubframe = (rawHref) => {
+      try {
+        const s = String(rawHref || '').toLowerCase();
+        if (!s || s === 'about:blank' || s === 'about:srcdoc') return false;
+        const u = new URL(s);
+        if (!['http:', 'https:'].includes(u.protocol)) return true;
+        const h = u.hostname;
+        const p = u.pathname;
+        if (
+          /(^|\.)(stripe\.com|stripe\.network|paypal\.com|paypalobjects\.com|braintreegateway\.com|adyen\.com|squarecdn\.com|alipay\.com|pay\.weixin\.qq\.com)$/.test(h) ||
+          /(^|\.)(recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com)$/.test(h) ||
+          h === 'challenges.cloudflare.com' ||
+          (h.endsWith('google.com') && p.startsWith('/recaptcha')) ||
+          /(^|\.)(accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com)$/.test(h)
+        ) {
+          return true;
+        }
+        return false;
+      } catch {
+        return true;
+      }
+    };
+
+    if (isSubframe) {
+      if (!input.allowSubframe && !input.isSubframe) {
+        return { skippedSubframe: true };
+      }
+      if (isBlockedSubframe(location.href)) {
+        return { skippedSubframe: true, blockedSubframe: true };
+      }
+      if (Date.now() >= input.deadline) {
+        throw new Error('页面已变化或请求已过期，请重新观察');
+      }
+      if (input.isSubframe && input.frameOrigin && location.origin !== input.frameOrigin) {
+        throw new Error('子框架来源已变化，请重新观察');
+      }
+    } else if (
       location.origin !== input.origin ||
       !samePageUrl(location.href, input.url) ||
       Date.now() >= input.deadline
@@ -278,6 +315,9 @@ export async function operate(input) {
     }
 
     if (input.op === 'observe') {
+      if (isSubframe && (innerWidth < 16 || innerHeight < 16 || document.visibilityState === 'hidden')) {
+        return { skippedSubframe: true };
+      }
       const nodes = new Map();
       const tree = [];
       const videos = [];
@@ -416,7 +456,7 @@ export async function operate(input) {
       }
 
       const ordered = [...popupInView, ...inView, ...offView];
-      const MAX_TREE = 220;
+      const MAX_TREE = isSubframe ? 80 : 220;
       for (const { n, r } of ordered) {
         if (tree.length >= MAX_TREE) {
           truncated = true;
@@ -549,10 +589,15 @@ export async function operate(input) {
         return direct.slice(0, maxLen);
       };
 
+      const extractedText = collectDeepText(document.body, isSubframe ? 1600 : 6000);
+      if (isSubframe && tree.length === 0 && extractedText.trim().length < 12) {
+        return { skippedSubframe: true };
+      }
       const snapshotId = crypto.randomUUID();
       const observedAt = Date.now();
       globalThis[stateKey] = { nodes, url: location.href, snapshotId, observedAt };
       return {
+        ...(isSubframe ? { isSubframe: true, frameUrl: location.href, frameOrigin: location.origin } : {}),
         snapshotId,
         observedAt,
         url: location.href,
@@ -569,7 +614,7 @@ export async function operate(input) {
         tree,
         truncated,
         videos,
-        text: collectDeepText(document.body, 6000),
+        text: extractedText,
       };
     }
 
@@ -752,7 +797,13 @@ export async function operate(input) {
       }
     }
 
-    if (!active() || !el.isConnected || !samePageUrl(location.href, input.url) || Date.now() >= input.deadline) {
+    if (
+      !active() ||
+      !el.isConnected ||
+      (!isSubframe && !samePageUrl(location.href, input.url)) ||
+      (isSubframe && input.frameOrigin && location.origin !== input.frameOrigin) ||
+      Date.now() >= input.deadline
+    ) {
       throw new Error('目标已变化，请重新观察');
     }
     if (input.op === 'follow') {
