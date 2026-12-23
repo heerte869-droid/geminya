@@ -126,6 +126,36 @@ test('ExtensionBridge + browser-host.mjs authenticate, frame Native Messaging, a
       assert.equal(err.details?.notDispatched, true);
       return true;
     });
+
+    // Simulate MCP server restart: dispose old bridge, spin up a brand-new bridge in the same dataDir,
+    // immediately invoke listAllTabs() BEFORE browser-host.mjs has reconnected, and verify it
+    // self-heals via fs.watch + waitForLauncher within <1.5s without throwing launcher_unavailable!
+    await bridge.dispose();
+    const bridge2 = new ExtensionBridge();
+    try {
+      await bridge2.start(dataDir);
+      const t0 = Date.now();
+      const tabsPromise = bridge2.listAllTabs();
+      // Drain waiting/paired messages from the surviving taskHost until the listAllTabs request arrives
+      let nextMsg = await readTask();
+      while (nextMsg.type !== 'request') {
+        nextMsg = await readTask();
+      }
+      assert.equal(nextMsg.op, 'listAllTabs');
+      taskHost.stdin.write(
+        encodeNativeMsg({
+          type: 'reply',
+          id: nextMsg.id,
+          result: { tabs: [{ tabId: '99', title: 'Recovered Tab', url: 'https://example.com/' }] },
+        })
+      );
+      const recovered = await tabsPromise;
+      const elapsed = Date.now() - t0;
+      assert.equal(recovered.tabs[0].tabId, '99');
+      assert.ok(elapsed < 2000, `Expected fast self-healing reconnect, took ${elapsed}ms`);
+    } finally {
+      await bridge2.dispose();
+    }
   } finally {
     pageHost?.kill('SIGTERM');
     taskHost?.kill('SIGTERM');

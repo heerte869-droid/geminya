@@ -149,22 +149,42 @@ function renderState(next) {
 
   const isPaused = Boolean(state.paused || cfg.paused || state.native?.userStopped);
 
-  // Hero status pill
+  // Hero status pill: reflect real end-to-end readiness (never show false green when Chrome is offline or permissions are missing)
+  const extHero = state.chromeExtension || {};
+  const natHero = state.native || {};
+  const permsHero = natHero.permissions || {};
+  const chromeConnected = Boolean(extHero.sharedConnected || extHero.autoReady);
+  const chromeNeedsReload = extHero.needsReload === true;
+  const missingRequiredPerm = permsHero.accessibility === false;
+
   const heroPill = el('heroPill');
   const heroPillText = el('heroPillText');
   heroPill.className = 'pill';
   if (isPaused) {
     heroPill.classList.add('danger');
     heroPillText.textContent = '已暂停';
-  } else if (state.chromeExtension?.sharedConnected) {
+  } else if (chromeNeedsReload) {
+    heroPill.classList.add('warn');
+    heroPillText.textContent = 'Chrome 扩展需刷新';
+  } else if (extHero.connectionState === 'multiple') {
+    heroPill.classList.add('warn');
+    heroPillText.textContent = 'Chrome 多配置冲突';
+  } else if (chromeConnected && natHero.helperBuilt && !missingRequiredPerm) {
     heroPill.classList.add('ok');
-    heroPillText.textContent = 'Chrome 已连接';
-  } else if (state.native?.helperBuilt) {
-    heroPill.classList.add('ok');
-    heroPillText.textContent = '待命中';
+    heroPillText.textContent = extHero.sharedConnected ? 'Chrome 已连接 · 全就绪' : 'Chrome + 桌面已就绪';
+  } else if (chromeConnected) {
+    heroPill.classList.add('warn');
+    heroPillText.textContent = missingRequiredPerm ? 'Chrome 已连 · 桌面缺权限' : 'Chrome 已连 · 桌面未构建';
+  } else if (natHero.helperBuilt) {
+    heroPill.classList.add('warn');
+    heroPillText.textContent = missingRequiredPerm
+      ? '桌面缺权限 · Chrome 未连'
+      : extHero.connectionState === 'offline'
+        ? '仅桌面就绪 · Chrome 未连'
+        : '仅桌面就绪 · 等待连接 Chrome';
   } else {
     heroPill.classList.add('warn');
-    heroPillText.textContent = '需要构建原生助手';
+    heroPillText.textContent = '未就绪 · 请构建并连接 Chrome';
   }
 
   // Pause/Resume button
@@ -576,6 +596,14 @@ app.ontoolresult = (result) => {
 app.onhostcontextchanged = (ctx) => applyTheme(ctx);
 
 wireUI();
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state) {
+    void callUiTool('ui_get_state', { probeNative: false }).then((fresh) => {
+      if (fresh) renderState(fresh);
+    });
+  }
+});
 
 (async () => {
   try {

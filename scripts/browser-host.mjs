@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
-import { constants } from 'node:fs';
+import { constants, watch } from 'node:fs';
 import { EXTENSION_ID, SOCKET_PREFIX } from '../lib/extension-id.js';
 import { MAX_FRAME, MAX_HOST_TO_EXT_FRAME, lines, writeLine } from '../lib/extension-wire.js';
 
@@ -53,8 +53,10 @@ async function endpoint() {
 let peer;
 let closed = false;
 let paired = false;
+let dialing = false;
 let timer;
-let backoff = 200;
+let watcher;
+let backoff = 100;
 let buffer = Buffer.alloc(0);
 let reconnectDeadline = Date.now() + 4800;
 
@@ -62,9 +64,40 @@ function finish() {
   if (closed) return;
   closed = true;
   clearTimeout(timer);
+  try {
+    watcher?.close();
+  } catch {}
+  watcher = null;
   peer?.destroy();
   process.stdin.destroy();
   process.stdout.end();
+}
+
+function startLinkWatch() {
+  if (watcher || closed) return;
+  const dir = path.dirname(record);
+  const base = path.basename(record);
+  try {
+    watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+      if (closed) return;
+      if (filename && !String(filename).startsWith(base)) return;
+      // Instant reconnect when MCP server restarts and atomically publishes a fresh link record
+      if (!peer && !dialing) {
+        clearTimeout(timer);
+        timer = null;
+        backoff = 100;
+        void dial();
+      }
+    });
+    watcher.on('error', () => {
+      try {
+        watcher?.close();
+      } catch {}
+      watcher = null;
+    });
+  } catch {
+    watcher = null;
+  }
 }
 
 function lost() {
@@ -80,21 +113,26 @@ function lost() {
     return;
   }
   if (launcher) frame({ type: 'waiting' });
+  startLinkWatch();
+  clearTimeout(timer);
   timer = setTimeout(
     dial,
     launcher ? backoff : Math.min(backoff, Math.max(0, reconnectDeadline - Date.now()))
   );
-  backoff = Math.min(backoff * 2, 1500);
+  backoff = Math.min(backoff * 2, 400);
 }
 
 async function dial() {
+  if (closed || dialing || peer) return;
+  dialing = true;
   try {
     const config = await endpoint();
     if (closed) return;
     const next = net.createConnection(config.socket);
     peer = next;
+    dialing = false;
     next.on('connect', () => {
-      backoff = 200;
+      backoff = 100;
       writeLine(next, {
         type: 'hello',
         key: config.key,
@@ -121,6 +159,7 @@ async function dial() {
       }
     });
   } catch {
+    dialing = false;
     if (closed) return;
     lost();
   }
@@ -145,4 +184,5 @@ process.stdin.on('data', (chunk) => {
 process.stdin.on('end', finish);
 process.stdin.on('error', finish);
 process.stdout.on('error', finish);
+startLinkWatch();
 void dial();
