@@ -297,3 +297,114 @@ test('live starlight-helper windows.list exposes manualAccessibilityRetried & of
     await client.dispose();
   }
 });
+
+test('cold-boot status() does not falsely report native.paused=true when config.paused=false and syncs persisted permissionMode & privateSkyLight', async (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('macOS-only native status test');
+    return;
+  }
+  const emitter = new EventEmitter();
+  let helperPerm = 'standard';
+  let helperSkyLight = false;
+  const calls = [];
+  const coldMockNative = Object.assign(emitter, {
+    connected: true,
+    async start() {
+      this.connected = true;
+    },
+    pauseNow() {},
+    async dispose() {},
+    async request(method, params = {}) {
+      calls.push({ method, params });
+      if (method === 'status') {
+        // Simulates a freshly spawned starlight-helper before session.start has ever run:
+        // _paused is true (no active session yet) while userStopped is false.
+        return {
+          permissions: { accessibility: true, inputMonitoring: true, screenCapture: true },
+          paused: true,
+          userStopped: false,
+          permissionMode: helperPerm,
+          privateInput: { available: true, empiricallyValidated: true, enabled: helperSkyLight },
+        };
+      }
+      if (method === 'policy.configure') {
+        helperPerm = params.permissionMode;
+        return { permissionMode: helperPerm };
+      }
+      if (method === 'input.configure') {
+        helperSkyLight = params.privateSkyLight === true;
+        return { available: true, empiricallyValidated: true, enabled: helperSkyLight };
+      }
+      return {};
+    },
+  });
+
+  const { coord, tmpDir } = await makeCoord(coldMockNative);
+  try {
+    await coord.configStore.update({
+      enabled: true,
+      paused: false,
+      permissionMode: 'elevated',
+      privateSkyLight: true,
+    });
+
+    const st = await coord.status({ probeNative: true });
+    assert.equal(st.paused, false);
+    assert.equal(st.native.paused, false, 'cold-boot idle helper must not report native.paused=true');
+    assert.equal(st.native.sessionActive, false, 'sessionActive should accurately reflect lazy warm-up');
+    assert.equal(st.native.ready, true);
+    assert.equal(st.native.userStopped, false);
+    assert.equal(st.native.permissionMode, 'elevated');
+    assert.equal(st.native.privateInput.enabled, true);
+    assert.ok(calls.some((c) => c.method === 'policy.configure' && c.params.permissionMode === 'elevated'));
+    assert.ok(calls.some((c) => c.method === 'input.configure' && c.params.privateSkyLight === true));
+
+    // External config.json pause (e.g. another session clicked Emergency Stop) is reflected immediately
+    const cfgPath = path.join(tmpDir, 'config.json');
+    const diskCfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    diskCfg.paused = true;
+    await fs.writeFile(cfgPath, JSON.stringify(diskCfg, null, 2) + '\n');
+
+    const pausedSt = await coord.status({ probeNative: true });
+    assert.equal(pausedSt.paused, true);
+    assert.equal(pausedSt.native.paused, true);
+    assert.equal(pausedSt.native.ready, false);
+  } finally {
+    await coord.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('live cold-boot StarlightCoordinator status() syncs real starlight-helper to persisted config without false native.paused', async (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('macOS-only live helper test');
+    return;
+  }
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'starlight-coldboot-live-'));
+  const coord = new StarlightCoordinator({
+    dataDir: tmpDir,
+    workspace: tmpDir,
+    helperPath: DEFAULT_HELPER_PATH,
+    deniedOrigins: ['http://127.0.0.1:59999'],
+  });
+  try {
+    await coord.configStore.load();
+    await coord.configStore.update({
+      enabled: true,
+      paused: false,
+      permissionMode: 'elevated',
+      privateSkyLight: true,
+    });
+    const st = await coord.status({ probeNative: true });
+    assert.equal(st.paused, false);
+    assert.equal(st.native.paused, false);
+    assert.equal(st.native.userStopped, false);
+    assert.equal(st.native.permissionMode, 'elevated');
+    if (st.native.privateInput?.available) {
+      assert.equal(st.native.privateInput.enabled, true);
+    }
+  } finally {
+    await coord.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
