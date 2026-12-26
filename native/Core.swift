@@ -1233,6 +1233,19 @@ func coreSelfTest() throws -> [String:Any] {
     }
     let filteredCG=filterLiveCGWindows(for:30519,in:syntheticCG)
     try expect(filteredCG.count == 1 && (filteredCG[0]["windowId"] as? Int) == 121758 && (filteredCG[0]["onScreen"] as? Bool) == false,"filterLiveCGWindows keeps real off-Space window and drops all 8 invisible 1470x30/33 strips, wrong layers, popups, and other PIDs")
+    // Verify click routing policy: web/Electron menu triggers & non-AXPress controls prefer
+    // SkyLight targeted-pointer in background, while native AppKit buttons and standard AXPress
+    // web buttons preserve pointer-free AXPress.
+    try expect(shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:false,targetInWebArea:true,targetRole:kAXPopUpButtonRole,advertisedPress:false,appIsActive:false,hasSemanticTarget:true),"background web AXPopUpButton (Radix dropdown) routes via targeted-pointer")
+    try expect(shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:false,targetInWebArea:true,targetRole:kAXPopUpButtonRole,advertisedPress:true,appIsActive:false,hasSemanticTarget:true),"background web AXPopUpButton even advertising AXPress routes via targeted-pointer")
+    try expect(shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:false,targetInWebArea:true,targetRole:kAXMenuItemRole,advertisedPress:false,appIsActive:false,hasSemanticTarget:true),"background web AXMenuItem routes via targeted-pointer")
+    try expect(shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:false,targetInWebArea:true,targetInWebMenu:true,targetRole:kAXRadioButtonRole,advertisedPress:true,appIsActive:false,hasSemanticTarget:true),"radio/checkbox item inside web AXMenu routes via targeted-pointer even with AXPress")
+    try expect(shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:false,targetInWebArea:true,targetRole:"AXGroup",advertisedPress:false,appIsActive:false,hasSemanticTarget:true),"background non-AXPress web node routes via targeted-pointer")
+    try expect(shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:true,isNativeAppKitButton:false,targetInWebArea:true,targetRole:kAXButtonRole,advertisedPress:true,appIsActive:false,hasSemanticTarget:true),"explicit coordinates over background web button honor targeted-pointer")
+    try expect(!shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:false,targetInWebArea:true,targetRole:kAXButtonRole,advertisedPress:true,appIsActive:false,hasSemanticTarget:true),"standard web AXButton with AXPress keeps pointer-free AXPress")
+    try expect(!shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:true,targetInWebArea:false,targetRole:kAXPopUpButtonRole,advertisedPress:true,appIsActive:false,hasSemanticTarget:true),"native AppKit NSPopUpButton keeps pointer-free AXPress")
+    try expect(!shouldPreferTargetedPointer(canTargetedPointer:true,explicitCoords:false,isNativeAppKitButton:true,targetInWebArea:false,targetRole:kAXButtonRole,advertisedPress:true,appIsActive:false,hasSemanticTarget:true),"native AppKit AXButton keeps pointer-free AXPress")
+    try expect(!shouldPreferTargetedPointer(canTargetedPointer:false,explicitCoords:true,isNativeAppKitButton:false,targetInWebArea:true,targetRole:kAXPopUpButtonRole,advertisedPress:false,appIsActive:false,hasSemanticTarget:true),"disabled SkyLight never routes targeted-pointer")
     let coreAssertions=passed
     let glideAssertions=try cursorGlideSelfTest();passed+=glideAssertions
     let identityAssertions=try axIdentitySelfTest();passed+=identityAssertions

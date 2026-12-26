@@ -10,7 +10,7 @@ test('macOS native helper --self-test passes all assertions', { skip: !isMac }, 
   const res = spawnSync(DEFAULT_HELPER_PATH, ['--self-test'], { encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const parsed = JSON.parse(res.stdout.trim());
-  assert.ok(parsed.result.passed >= 340, `Expected >= 340 passed assertions, got ${parsed.result.passed}`);
+  assert.ok(parsed.result.passed >= 380, `Expected >= 380 passed assertions, got ${parsed.result.passed}`);
   assert.equal(parsed.result.guiActions, 0);
   assert.equal(parsed.result.permissionPrompts, 0);
 });

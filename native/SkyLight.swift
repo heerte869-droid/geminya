@@ -152,6 +152,14 @@ extension NativeEngine {
         }
     }
     func targetedPointer(_ phase:PointerPhase,point:CGPoint,button:String,count:Int,group:Int64,snapshot s:SnapshotRecord,target t:WindowTarget,generation:UInt64) throws {
+        // Ensure a secondary window in an inactive app is its app-local AXMain window
+        // (does not activate the app or disturb the user's foreground window), matching targetedKey.
+        if !t.app.isActive && (ax(t.element,kAXMainAttribute) as? Bool != true) {
+            var mainSettable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(t.element,kAXMainAttribute as CFString,&mainSettable) == .success, mainSettable.boolValue {
+                _ = AXUIElementSetAttributeValue(t.element,kAXMainAttribute as CFString,kCFBooleanTrue)
+            }
+        }
         let b:CGMouseButton=button=="right" ? .right : .left
         let type:CGEventType=phase == .drag ? (b == .right ? .rightMouseDragged : .leftMouseDragged) : phase == .down ? (b == .right ? .rightMouseDown : .leftMouseDown) : (b == .right ? .rightMouseUp : .leftMouseUp)
         guard let event=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:b),let release=CGEvent(mouseEventSource:nil,mouseType:b == .right ? .rightMouseUp : .leftMouseUp,mouseCursorPosition:point,mouseButton:b) else {throw NativeError("delivery_failed","Cannot create targeted pointer event")}

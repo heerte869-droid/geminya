@@ -3,6 +3,42 @@ import AppKit
 import ApplicationServices
 import QuartzCore
 
+func shouldPreferTargetedPointer(
+    canTargetedPointer: Bool,
+    explicitCoords: Bool,
+    isNativeAppKitButton: Bool,
+    targetInWebArea: Bool,
+    targetInWebMenu: Bool = false,
+    targetRole: String?,
+    advertisedPress: Bool,
+    appIsActive: Bool,
+    hasSemanticTarget: Bool
+) -> Bool {
+    guard canTargetedPointer else { return false }
+    // Web / Electron dropdown triggers & menu items (Radix UI, Headless UI, shadcn, ChatGPT/Codex)
+    // inside AXWebArea often bind pointerdown/pointerup and ignore synthetic DOM click (Web AXPress).
+    if targetInWebArea, targetInWebMenu || (targetRole.map {
+       [kAXPopUpButtonRole, kAXComboBoxRole, kAXMenuButtonRole, kAXMenuItemRole].contains($0)
+    } == true) {
+        return true
+    }
+    // Clickable web controls that omit AXPress rely on real pointer events when SkyLight is available.
+    if targetInWebArea && !advertisedPress {
+        return true
+    }
+    // Explicit window-local coordinates (no elementRef): honor pointer intent in both foreground
+    // and background whenever the target is inside a webview, not a native AppKit button, or raw.
+    if explicitCoords && (targetInWebArea || !isNativeAppKitButton || !hasSemanticTarget) {
+        return true
+    }
+    // Editable text/combo fields clicked to move focus or caret.
+    if let role = targetRole, [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role),
+       (appIsActive || !advertisedPress) {
+        return true
+    }
+    return false
+}
+
 extension NativeEngine {
     func validatedSnapshot(_ p:[String:Any],generation:UInt64) throws -> (SnapshotRecord,WindowTarget,ElementRecord?) {
         try state.check(generation)
@@ -181,26 +217,41 @@ extension NativeEngine {
         case "click":
             let count=try boundedInt(p["count"],1,1,2);let button=p["button"] as? String ?? "left"
             guard ["left","right"].contains(button) else { throw NativeError("invalid_params","Only left and right clicks are supported") }
-            // In Electron / Chromium webviews, AXPress on AXTextField/AXTextArea/AXComboBox
-            // or non-button coordinate hits often fails to trigger DOM mousedown/focus/dropdowns.
-            // Prefer targeted pointer ONLY when SkyLight + Input Monitoring + exact active/main
-            // window + non-frameless target are all satisfied, and keep semantic AXPress for
-            // native buttons (AXButton/AXCheckBox/AXRadioButton/AXMenuItem/AXPopUpButton).
+            // Keep pointer-free AXPress for native AppKit buttons and standard web buttons that
+            // advertise AXPress, while routing Electron/Web menu triggers & items (Radix UI /
+            // Headless UI pointerdown triggers), non-AXPress web nodes, and explicit coordinate
+            // clicks through validated SkyLight window-targeted pointer events in the background.
             let semanticTarget = try semanticClickTarget(s,e,point:at)
+            let targetElement = e?.element ?? semanticTarget
             let targetRole = e?.role ?? semanticTarget.flatMap { axString($0,kAXRoleAttribute) }
-            let isNativeButton = targetRole.map { [kAXButtonRole,kAXCheckBoxRole,kAXRadioButtonRole,kAXMenuItemRole,kAXPopUpButtonRole].contains($0) } ?? false
+            let targetInWebArea = targetElement.map { isInsideWebArea($0) } ?? false
+            let targetInWebMenu = targetInWebArea && (targetElement.map { isInsideWebMenu($0) } ?? false)
+            let targetAdvertisedPress = targetElement.map { axActions($0).contains(kAXPressAction) } ?? false
+            let isNativeAppKitButton = !targetInWebArea && (targetRole.map { [kAXButtonRole,kAXCheckBoxRole,kAXRadioButtonRole,kAXMenuItemRole,kAXPopUpButtonRole].contains($0) } ?? false)
             let explicitCoords = (p["x"] != nil || p["y"] != nil) && e == nil
             let hasWindowMain:Bool = {
                 if (ax(t.element,kAXMainAttribute) as? Bool == true) || (ax(t.element,kAXFocusedAttribute) as? Bool == true) { return true }
                 let root = AXUIElementCreateApplication(s.pid)
-                guard let w = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute) else { return false }
-                return CFEqual(w,t.element)
+                if let w = ax(root,kAXFocusedWindowAttribute) ?? ax(root,kAXMainWindowAttribute), CFEqual(w,t.element) { return true }
+                var mainSettable = DarwinBoolean(false)
+                return !t.app.isActive &&
+                    AXUIElementIsAttributeSettable(t.element,kAXMainAttribute as CFString,&mainSettable) == .success &&
+                    mainSettable.boolValue
             }()
             let canTargetedPointer = privateInput.available && privateInput.enabled && CGPreflightListenEventAccess() && hasWindowMain && (e == nil || e!.frame != nil)
-            let preferPointer = canTargetedPointer && (
-                (explicitCoords && !isNativeButton && (t.app.isActive || semanticTarget == nil)) ||
-                (e != nil && [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(e!.role) && (t.app.isActive || !axActions(e!.element).contains(kAXPressAction)))
+            let preferPointer = shouldPreferTargetedPointer(
+                canTargetedPointer: canTargetedPointer,
+                explicitCoords: explicitCoords,
+                isNativeAppKitButton: isNativeAppKitButton,
+                targetInWebArea: targetInWebArea,
+                targetInWebMenu: targetInWebMenu,
+                targetRole: targetRole,
+                advertisedPress: targetAdvertisedPress,
+                appIsActive: t.app.isActive,
+                hasSemanticTarget: semanticTarget != nil
             )
+            let menuTriggerElement:AXUIElement? = (targetRole.map { [kAXPopUpButtonRole,kAXComboBoxRole,kAXMenuButtonRole].contains($0) } == true) ? targetElement : nil
+            let expandedBefore:Bool? = menuTriggerElement.flatMap { ax($0,kAXExpandedAttribute) as? Bool }
             // Native NSOutlineView / NSTableView rows (including remote XPC NSOpenPanel file sheets)
             // live in a separate XPC view service and select cleanly via kAXSelectedAttribute.
             let candidateRow:AXUIElement? = {
@@ -381,6 +432,27 @@ extension NativeEngine {
                     if i<count { Thread.sleep(forTimeInterval:0.06) }
                 }
                 route="targeted-pointer"
+                if let trigger = menuTriggerElement {
+                    if let before = expandedBefore {
+                        let deadline = Date().addingTimeInterval(0.22)
+                        while Date() < deadline {
+                            try state.check(generation)
+                            if let after = ax(trigger,kAXExpandedAttribute) as? Bool, after != before {
+                                verified = true
+                                verification = "Menu trigger AXExpanded changed (\(before) -> \(after)) via targeted-pointer."
+                                break
+                            }
+                            Thread.sleep(forTimeInterval:0.025)
+                        }
+                    } else {
+                        // Allow async Radix/React portal mount even when aria-expanded is omitted.
+                        let deadline = Date().addingTimeInterval(0.12)
+                        while Date() < deadline {
+                            try state.check(generation)
+                            Thread.sleep(forTimeInterval:0.02)
+                        }
+                    }
+                }
             }
         case "axAction":
             guard let e else { throw NativeError("invalid_params","axAction requires elementRef") }
@@ -478,6 +550,20 @@ extension NativeEngine {
         }
         return false
     }
+    private func isInsideWebMenu(_ element:AXUIElement) -> Bool {
+        var cur:AXUIElement? = element
+        for _ in 0..<8 {
+            guard let c = cur else { break }
+            if let r = axString(c,kAXRoleAttribute) {
+                if r == "AXMenu" || r == "AXPopover" { return true }
+                if r == "AXWebArea" || r == kAXWindowRole { return false }
+            }
+            if let p = ax(c,kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() {
+                cur = (p as! AXUIElement)
+            } else { break }
+        }
+        return false
+    }
     private func normalizedReadBackMatches(_ actual:String?,_ expected:String) -> Bool {
         guard let actual else { return expected.isEmpty }
         if actual == expected { return true }
@@ -559,9 +645,19 @@ extension NativeEngine {
         }
         if let e=element {
             if let live=axFrame(e.element), live.width>0, live.height>0, s.frame.intersects(live) {
+                let visible = live.intersection(s.frame)
+                if !visible.isNull, visible.width > 0, visible.height > 0 {
+                    return CGPoint(x:visible.midX,y:visible.midY)
+                }
                 return CGPoint(x:live.midX,y:live.midY)
             }
-            if let frame=e.frame { return CGPoint(x:frame.midX,y:frame.midY) }
+            if let frame=e.frame {
+                let visible = frame.intersection(s.frame)
+                if !visible.isNull, visible.width > 0, visible.height > 0 {
+                    return CGPoint(x:visible.midX,y:visible.midY)
+                }
+                return CGPoint(x:frame.midX,y:frame.midY)
+            }
         }
         // Only keep keyboard/wait actions anchored on the visible focused input control
         // (or existing cursor position on this window). Window-level scroll stays centered.
